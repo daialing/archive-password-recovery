@@ -1,0 +1,224 @@
+{
+  "measured_at": "2026-12-18T04:31:19.152798+00:00",
+  "note": "本机单次实测；小样本与短预算，仅用于本机校准记录，不构成公开基准承诺",
+  "hardware": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "logical_cores": 32,
+    "physical_cores": 24,
+    "memory_total_bytes": 68388122624,
+    "gpu_names": [
+      "NVIDIA GeForce RTX 5060 Ti"
+    ],
+    "gpu_backend": "cuda",
+    "gpu_memory_bytes": 17102274560,
+    "disk_type": "fixed:hdd",
+    "gil_enabled": true
+  },
+  "tiers": {
+    "ECO": {
+      "profile": {
+        "mode": "ECO",
+        "max_workers": 16,
+        "gpu_enabled": true,
+        "notes": "",
+        "hashcat_workload": 1,
+        "memory_budget_ratio": 0.25,
+        "candidate_buffer": "small",
+        "io_concurrency": "low",
+        "extract_threads": 2,
+        "status_refresh_hz": 1,
+        "process_priority": "low"
+      },
+      "concurrency": {
+        "mode": "ECO",
+        "worker_count": 2,
+        "memory_budget_bytes": 10900022272,
+        "io_limit": 2,
+        "extract_threads": 2,
+        "hashcat_workload": 1,
+        "candidate_buffer": "small",
+        "status_refresh_hz": 1,
+        "process_priority": "low",
+        "worker_pool_kind": "process_pool",
+        "memory_budget_ratio": 0.25
+      }
+    },
+    "BALANCED": {
+      "profile": {
+        "mode": "BALANCED",
+        "max_workers": 30,
+        "gpu_enabled": true,
+        "notes": "",
+        "hashcat_workload": 3,
+        "memory_budget_ratio": 0.5,
+        "candidate_buffer": "double",
+        "io_concurrency": "auto",
+        "extract_threads": 24,
+        "status_refresh_hz": 2,
+        "process_priority": "normal"
+      },
+      "concurrency": {
+        "mode": "BALANCED",
+        "worker_count": 4,
+        "memory_budget_bytes": 21800044544,
+        "io_limit": 4,
+        "extract_threads": 24,
+        "hashcat_workload": 3,
+        "candidate_buffer": "double",
+        "status_refresh_hz": 2,
+        "process_priority": "normal",
+        "worker_pool_kind": "process_pool",
+        "memory_budget_ratio": 0.5
+      }
+    },
+    "MAX": {
+      "profile": {
+        "mode": "MAX",
+        "max_workers": 32,
+        "gpu_enabled": true,
+        "notes": "",
+        "hashcat_workload": 4,
+        "memory_budget_ratio": 0.85,
+        "candidate_buffer": "ring_large",
+        "io_concurrency": "max",
+        "extract_threads": 32,
+        "status_refresh_hz": 4,
+        "process_priority": "high"
+      },
+      "concurrency": {
+        "mode": "MAX",
+        "worker_count": 8,
+        "memory_budget_bytes": 37060075724,
+        "io_limit": 8,
+        "extract_threads": 32,
+        "hashcat_workload": 4,
+        "candidate_buffer": "ring_large",
+        "status_refresh_hz": 4,
+        "process_priority": "high",
+        "worker_pool_kind": "process_pool",
+        "memory_budget_ratio": 0.85
+      }
+    }
+  },
+  "scan": {
+    "files_seen": 32,
+    "archives": 29,
+    "elapsed_ms": 20.177,
+    "peak_bytes": 471177
+  },
+  "hash_extraction": [
+    {
+      "sample": "enc_zipcrypto.zip",
+      "elapsed_ms": 104.615,
+      "hash_length": 183
+    },
+    {
+      "sample": "enc_aes256.zip",
+      "elapsed_ms": 104.517,
+      "hash_length": 187
+    },
+    {
+      "sample": "enc_rar5.rar",
+      "elapsed_ms": 126.04,
+      "hash_length": 96
+    },
+    {
+      "sample": "enc_7z_aes.7z",
+      "elapsed_ms": 0.276,
+      "hash_length": 200
+    }
+  ],
+  "candidate_generation": {
+    "mask_10k_candidates": 10000,
+    "mask_10k_ms": 0.615,
+    "mask_10k_per_second": 16260162.6,
+    "chinese_candidates": 639,
+    "chinese_ms": 0.089,
+    "chinese_per_second": 7179775.3,
+    "rule_candidates": 156,
+    "rule_ms": 0.041,
+    "rule_per_second": 3804878.0
+  },
+  "hashcat": {
+    "sample": "enc_zipcrypto.zip",
+    "mode": 17200,
+    "found": [
+      "TestPass123"
+    ],
+    "status": "Cracked",
+    "progress": "2",
+    "speed": "166 H/s (7.07ms) @ Accel:384 Loops:1 Thr:32 Vec:1",
+    "temp_celsius": 42,
+    "elapsed_seconds": 2.867,
+    "wall_candidates_per_second": 0.7
+  },
+  "extraction": {
+    "bytes": 8388608,
+    "elapsed_ms": 24.001,
+    "throughput_mb_per_second": 333.32,
+    "exit_code": 0,
+    "peak_bytes": 282124
+  },
+  "realtime_sample": {
+    "timestamp": "2026-12-18T04:31:23.135438+00:00",
+    "cpu_total_percent": 8.870967741935484,
+    "cpu_per_core": [
+      0.0,
+      20.0,
+      0.0,
+      20.0,
+      0.0,
+      50.0,
+      25.0,
+      100.0,
+      0.0,
+      20.0,
+      0.0,
+      20.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cpu_available": true,
+    "cpu_reason": "",
+    "memory_total_bytes": 68388122624,
+    "memory_used_bytes": 24736542720,
+    "memory_available_bytes": 43651579904,
+    "memory_available": true,
+    "memory_reason": "",
+    "process_memory": {
+      "main_bytes": 57556992,
+      "worker_bytes": 0,
+      "hashcat_bytes": 0,
+      "sevenzip_bytes": 0,
+      "other_bytes": 0,
+      "total_bytes": 57556992
+    },
+    "gpu": {
+      "available": true,
+      "name": "NVIDIA GeForce RTX 5060 Ti",
+      "utilization_percent": 100.0,
+      "temperature_celsius": 42.0,
+      "memory_used_bytes": 520327168,
+      "memory_total_bytes": 17103323136,
+      "reason": ""
+    }
+  }
+}

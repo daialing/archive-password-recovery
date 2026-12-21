@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# 用户密码本与下载字典内容
+/pass/
+/inbox/
+
+# 运行状态与日志
+/data/
+/logs/
+
+# 持久化用户配置
+/config.toml
+
+# 发布包与本地产物
+/archrecover-*-win64.zip
+/fixtures/samples/
+__pycache__/
+/exports/
+*.db
+*.db.bak-*
+/config.toml.*
+*.bak
+/.archrecover_staging/
+!/pass/.gitkeep
+!/inbox/.gitkeep
+!/data/.gitkeep
+!/logs/.gitkeep

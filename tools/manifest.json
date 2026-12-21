@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-18T00:13:02.046140+00:00",
+  "tools": {
+    "7zip": {
+      "version": "26.06",
+      "source": "https://www.7-zip.org/a/7z2606-x64.exe",
+      "package": "packages/7z2606-x64.exe",
+      "sha256": "9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC",
+      "installed_path": "C:\\Program Files\\7-Zip\\7z.exe",
+      "license": "licenses/7zip-LICENSE.txt",
+      "kind": "installer"
+    },
+    "hashcat": {
+      "version": "8.1.0",
+      "source": "https://hashcat.net/files/hashcat-8.1.0.7z",
+      "signature_source": "https://hashcat.net/files/hashcat-8.1.0.7z.asc",
+      "package": "packages/hashcat-8.1.0.7z",
+      "signature": "packages/hashcat-8.1.0.7z.asc",
+      "sha256": "876B8F03C980580A5293334476DDF9EBF5781C4F730C87373C1B4D44EEEA97A0",
+      "installed_path": "hashcat/hashcat.exe",
+      "license": "licenses/hashcat-LICENSE.txt",
+      "kind": "archive"
+    },
+    "john": {
+      "version": "1.9.0-jumbo-1+bleeding-126b2a4814 2025-01-28 23:51:55 +0100",
+      "release": "v1.9.1-ce",
+      "release_url": "https://github.com/openwall/john-packages/releases/latest",
+      "source": "https://github.com/openwall/john-packages/releases/download/v1.9.1-ce/winX64_1_JtR.7z",
+      "package": "packages/john-win64.7z",
+      "sha256": "8259F751378FD0F81A298E52C1277D9C6B08A0D5EB6BA66C46D5DC25B9DE3607",
+      "installed_path": "john/run/john.exe",
+      "license": "licenses/john-LICENSE.txt",
+      "kind": "archive",
+      "extractors": {
+        "zip2john": {
+          "path": "john/run/zip2john.exe",
+          "form": "exe"
+        },
+        "rar2john": {
+          "path": "john/run/rar2john.exe",
+          "form": "exe"
+        },
+        "7z2john": {
+          "path": "john/run/7z2john.pl",
+          "form": "perl-only",
+          "note": "官方包仅提供 Perl 版且本机无 Perl；使用纯 Python 回退 archrecover.sevenzip_hash.extract_7z_hash，不要求安装 Perl",
+          "python_fallback": "archrecover.sevenzip_hash.extract_7z_hash"
+        }
+      }
+    }
+  }
+}

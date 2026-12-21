@@ -1,0 +1,846 @@
+{
+  "version": 1,
+  "generated_by": "fixtures/make_fixtures.py",
+  "note": "测试样本；加密样本由本机 7-Zip 26.06 与 WinRAR 7.00 生成；RAR3 为合成解析样本。",
+  "samples": [
+    {
+      "name": "plain.zip",
+      "file": "plain.zip",
+      "files": [
+        "plain.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "python zipfile deterministic deflate",
+      "note": null,
+      "sha256": "5e8e84daeee7b59d7e977c11819534f6f95346ce6b3553175f6a74a194c278dc",
+      "files_sha256": {
+        "plain.zip": "5e8e84daeee7b59d7e977c11819534f6f95346ce6b3553175f6a74a194c278dc"
+      }
+    },
+    {
+      "name": "no_extension",
+      "file": "no_extension",
+      "files": [
+        "no_extension"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": true,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "magic-only zip copied to extensionless name",
+      "note": null,
+      "sha256": "b8fa15b27f04e57177c1d0fb4825c664a76d97727815ec6fc0ae7f880fbe5fa1",
+      "files_sha256": {
+        "no_extension": "b8fa15b27f04e57177c1d0fb4825c664a76d97727815ec6fc0ae7f880fbe5fa1"
+      }
+    },
+    {
+      "name": "strange.xyz",
+      "file": "strange.xyz",
+      "files": [
+        "strange.xyz"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": true,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "magic-only zip with weird suffix",
+      "note": null,
+      "sha256": "fd6ff6922e58f503f5dc87ae17ba0387a2b1df683bdbfd424bfc722b742d0cef",
+      "files_sha256": {
+        "strange.xyz": "fd6ff6922e58f503f5dc87ae17ba0387a2b1df683bdbfd424bfc722b742d0cef"
+      }
+    },
+    {
+      "name": "fake.rar",
+      "file": "fake.rar",
+      "files": [
+        "fake.rar"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": true,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "zip bytes with .rar extension (extension mismatch)",
+      "note": null,
+      "sha256": "50b3c5c97588ae2972e64d56c3cc0c06d4ee5bf11c07a37a84b63de7f4c9532f",
+      "files_sha256": {
+        "fake.rar": "50b3c5c97588ae2972e64d56c3cc0c06d4ee5bf11c07a37a84b63de7f4c9532f"
+      }
+    },
+    {
+      "name": "empty.zip",
+      "file": "empty.zip",
+      "files": [
+        "empty.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": null,
+      "codec_ids": [],
+      "file_count": 0,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "empty zip central directory only",
+      "note": null,
+      "sha256": "8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85",
+      "files_sha256": {
+        "empty.zip": "8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85"
+      }
+    },
+    {
+      "name": "corrupt.zip",
+      "file": "corrupt.zip",
+      "files": [
+        "corrupt.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": null,
+      "codec": null,
+      "codec_ids": [],
+      "file_count": null,
+      "quarantine_reason": "CORRUPTED",
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "QUARANTINED",
+      "generation": "zip truncated to 12 bytes after PK local magic",
+      "note": null,
+      "sha256": "0d764bdad74e3f2f0a0a08feb7cc072d38ea024a7cd9e6a8a7928b877c33f5f8",
+      "files_sha256": {
+        "corrupt.zip": "0d764bdad74e3f2f0a0a08feb7cc072d38ea024a7cd9e6a8a7928b877c33f5f8"
+      }
+    },
+    {
+      "name": "split.zip",
+      "file": "split.zip.001",
+      "files": [
+        "split.zip.001",
+        "split.zip.002"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "deterministic zip bytes split into .zip.001/.zip.002",
+      "note": null,
+      "sha256": "94b56bd79c41bff1873a7ff77b46b0110b7746ebe6949cf335e7b8adb23157ca",
+      "files_sha256": {
+        "split.zip.001": "94b56bd79c41bff1873a7ff77b46b0110b7746ebe6949cf335e7b8adb23157ca",
+        "split.zip.002": "13e41262a6bd8636367e91899f381101e9f0cc5bdd5fa6e51e77d0cdaf355b61"
+      }
+    },
+    {
+      "name": "missing.zip",
+      "file": "missing.zip.001",
+      "files": [
+        "missing.zip.001",
+        "missing.zip.003"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": null,
+      "codec": null,
+      "codec_ids": [],
+      "file_count": null,
+      "quarantine_reason": "MISSING_VOLUME",
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "QUARANTINED",
+      "generation": "split zip missing part .002 (present .001/.003)",
+      "note": null,
+      "sha256": "168f8918f0c0853177cc77ab79ee6663bc89c75fffa23ad41dc09289e09a9618",
+      "files_sha256": {
+        "missing.zip.001": "168f8918f0c0853177cc77ab79ee6663bc89c75fffa23ad41dc09289e09a9618",
+        "missing.zip.003": "f0847ef36dde776bba5a9e3c22695cc22934479cd390ce768822b05c218d79b8"
+      }
+    },
+    {
+      "name": "dup_a.zip",
+      "file": "dup_a.zip",
+      "files": [
+        "dup_a.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "original duplicate content",
+      "note": null,
+      "sha256": "b289956312286ad25b9b8f8bdb7732e57047337e9c05c65004aa0174f8a873f2",
+      "files_sha256": {
+        "dup_a.zip": "b289956312286ad25b9b8f8bdb7732e57047337e9c05c65004aa0174f8a873f2"
+      }
+    },
+    {
+      "name": "dup_b.zip",
+      "file": "dup_b.zip",
+      "files": [
+        "dup_b.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": "dup_a.zip",
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "DUPLICATE",
+      "generation": "renamed copy of dup_a.zip",
+      "note": null,
+      "sha256": "b289956312286ad25b9b8f8bdb7732e57047337e9c05c65004aa0174f8a873f2",
+      "files_sha256": {
+        "dup_b.zip": "b289956312286ad25b9b8f8bdb7732e57047337e9c05c65004aa0174f8a873f2"
+      }
+    },
+    {
+      "name": "dir_a/same.zip",
+      "file": "dir_a/same.zip",
+      "files": [
+        "dir_a/same.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "same-name different-content group A",
+      "note": null,
+      "sha256": "00a8ba3da01f1c3822ee536b9ef1b8cfa9b8b066740689daa28d0837c0997ad2",
+      "files_sha256": {
+        "dir_a/same.zip": "00a8ba3da01f1c3822ee536b9ef1b8cfa9b8b066740689daa28d0837c0997ad2"
+      }
+    },
+    {
+      "name": "dir_b/same.zip",
+      "file": "dir_b/same.zip",
+      "files": [
+        "dir_b/same.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "same-name different-content group B",
+      "note": null,
+      "sha256": "9a6ec0a2038f2bd968d211759f81d2cf0580628c90a4463db1688a8914cf3ba9",
+      "files_sha256": {
+        "dir_b/same.zip": "9a6ec0a2038f2bd968d211759f81d2cf0580628c90a4463db1688a8914cf3ba9"
+      }
+    },
+    {
+      "name": "enc_zipcrypto.zip",
+      "file": "enc_zipcrypto.zip",
+      "files": [
+        "enc_zipcrypto.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "ZIPCRYPTO",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 17200,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -tzip -mem=ZipCrypto",
+      "note": null,
+      "sha256": "fb5ceec1a1724da678fd533facab5cf5dcfd0aa7f30c31bc9c0c7b1375feb63b",
+      "files_sha256": {
+        "enc_zipcrypto.zip": "fb5ceec1a1724da678fd533facab5cf5dcfd0aa7f30c31bc9c0c7b1375feb63b"
+      }
+    },
+    {
+      "name": "enc_zipcrypto_dbonly.zip",
+      "file": "enc_zipcrypto_dbonly.zip",
+      "files": [
+        "enc_zipcrypto_dbonly.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "ZIPCRYPTO",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "DbOnlyPass456",
+      "expected_hashcat_mode": 17200,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -tzip -mem=ZipCrypto with password reserved for password-db decoy test",
+      "note": null,
+      "sha256": "afcdc3a5ea7a333ffe23dbf7add1b782cacc309220c3fb7e5ec9145b39f8288e",
+      "files_sha256": {
+        "enc_zipcrypto_dbonly.zip": "afcdc3a5ea7a333ffe23dbf7add1b782cacc309220c3fb7e5ec9145b39f8288e"
+      }
+    },
+    {
+      "name": "enc_aes256.zip",
+      "file": "enc_aes256.zip",
+      "files": [
+        "enc_aes256.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "WINZIP_AES_256",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 13600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -tzip -mem=AES256",
+      "note": null,
+      "sha256": "2baeb157b2a5f0b0620a559e05b3fbeedb0d31ab48c66adce8164707041a66d3",
+      "files_sha256": {
+        "enc_aes256.zip": "2baeb157b2a5f0b0620a559e05b3fbeedb0d31ab48c66adce8164707041a66d3"
+      }
+    },
+    {
+      "name": "enc_cn_7z.7z",
+      "file": "enc_cn_7z.7z",
+      "files": [
+        "enc_cn_7z.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "SEVEN_ZIP_AES",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes",
+        "lzma2"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": " 中文 密码 ",
+      "expected_hashcat_mode": 11600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -t7z -mhe=off with leading/trailing spaces + Chinese password",
+      "note": "7-Zip 26.06 的 zip 加密不接受非 ASCII 密码，中文/首尾空格密码样本用 7z 容器验证",
+      "sha256": "66353650f1207f79288c7c2a3be5ba9cb91ad49e3e467396f2a3e33fb999ace1",
+      "files_sha256": {
+        "enc_cn_7z.7z": "66353650f1207f79288c7c2a3be5ba9cb91ad49e3e467396f2a3e33fb999ace1"
+      }
+    },
+    {
+      "name": "enc_7z_aes.7z",
+      "file": "enc_7z_aes.7z",
+      "files": [
+        "enc_7z_aes.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "SEVEN_ZIP_AES",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes",
+        "lzma2"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 11600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -t7z -mhe=off (LZMA2 + AES)",
+      "note": "官方 7z2john 仅 Perl；使用纯 Python sevenzip_hash 回退",
+      "sha256": "650b91f59865a563f9bfff95dec512b844ff365951932873ecc85cedf58f9c05",
+      "files_sha256": {
+        "enc_7z_aes.7z": "650b91f59865a563f9bfff95dec512b844ff365951932873ecc85cedf58f9c05"
+      }
+    },
+    {
+      "name": "enc_7z_store.7z",
+      "file": "enc_7z_store.7z",
+      "files": [
+        "enc_7z_store.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "SEVEN_ZIP_AES",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes",
+        "copy"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 11600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -t7z -mx=0 -mhe=off (Copy + AES)",
+      "note": null,
+      "sha256": "d72a6788dad60027d12ff3afdc69778743e1b2ab8910adeaa7063bb4494c6a99",
+      "files_sha256": {
+        "enc_7z_store.7z": "d72a6788dad60027d12ff3afdc69778743e1b2ab8910adeaa7063bb4494c6a99"
+      }
+    },
+    {
+      "name": "enc_rar5.rar",
+      "file": "enc_rar5.rar",
+      "files": [
+        "enc_rar5.rar"
+      ],
+      "format": "RAR5",
+      "encryption": "RAR5",
+      "header_encrypted": false,
+      "codec": "rar5-compressed",
+      "codec_ids": [
+        "rar5-compressed"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 13000,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "WinRAR 7.00 rar.exe -ma5 -p",
+      "note": null,
+      "sha256": "0be3bfc8adbbb960133be16c990efdcc09ea4b946c233a7c2f62913694879383",
+      "files_sha256": {
+        "enc_rar5.rar": "0be3bfc8adbbb960133be16c990efdcc09ea4b946c233a7c2f62913694879383"
+      }
+    },
+    {
+      "name": "rar3_header_only.rar",
+      "file": "rar3_header_only.rar",
+      "files": [
+        "rar3_header_only.rar"
+      ],
+      "format": "RAR3",
+      "encryption": "RAR3",
+      "header_encrypted": true,
+      "codec": null,
+      "codec_ids": [],
+      "file_count": null,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": 12500,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "synthetic RAR3 header-encrypted probe/extractor fixture",
+      "note": "本机 WinRAR 7.00 仅支持创建 RAR5（-ma4 未知选项），无法创建真实 RAR3 加密样本；此样本仅验证解析与 rar2john 提取形态",
+      "sha256": "b18ff7c02ec21298634305a322197d90db54e7a55ec3fe098adf246862e6e693",
+      "files_sha256": {
+        "rar3_header_only.rar": "b18ff7c02ec21298634305a322197d90db54e7a55ec3fe098adf246862e6e693"
+      }
+    },
+    {
+      "name": "enc_aes128.zip",
+      "file": "enc_aes128.zip",
+      "files": [
+        "enc_aes128.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "WINZIP_AES_128",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 13600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -tzip -mem=AES128",
+      "note": null,
+      "sha256": "29dfeef008aecbb0f7d8d584e07057b5091e94acf812cc4ce83bb85890356427",
+      "files_sha256": {
+        "enc_aes128.zip": "29dfeef008aecbb0f7d8d584e07057b5091e94acf812cc4ce83bb85890356427"
+      }
+    },
+    {
+      "name": "enc_aes192.zip",
+      "file": "enc_aes192.zip",
+      "files": [
+        "enc_aes192.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "WINZIP_AES_192",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 13600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -tzip -mem=AES192",
+      "note": null,
+      "sha256": "06e38975e5a7103ecf81d52f41542e35aa532a6aa98c2af658e072d36628f3a0",
+      "files_sha256": {
+        "enc_aes192.zip": "06e38975e5a7103ecf81d52f41542e35aa532a6aa98c2af658e072d36628f3a0"
+      }
+    },
+    {
+      "name": "enc_7z_long.7z",
+      "file": "enc_7z_long.7z",
+      "files": [
+        "enc_7z_long.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "SEVEN_ZIP_AES",
+      "header_encrypted": false,
+      "codec": "aes",
+      "codec_ids": [
+        "aes",
+        "lzma2"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "LongPassword-1234567890-ABCDEFGHIJKLMNOPQRSTUVWXYZ-!@#%^&*()",
+      "expected_hashcat_mode": 11600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -t7z -mhe=off with long special password",
+      "note": null,
+      "sha256": "259167947a2737332ff04fa5acf45f35054659845d739cfdf88a95b4c6193ce9",
+      "files_sha256": {
+        "enc_7z_long.7z": "259167947a2737332ff04fa5acf45f35054659845d739cfdf88a95b4c6193ce9"
+      }
+    },
+    {
+      "name": "enc_7z_mhe.7z",
+      "file": "enc_7z_mhe.7z",
+      "files": [
+        "enc_7z_mhe.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "SEVEN_ZIP_AES",
+      "header_encrypted": true,
+      "codec": "aes",
+      "codec_ids": [
+        "aes"
+      ],
+      "file_count": null,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 11600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -t7z -mhe=on (encrypted header)",
+      "note": null,
+      "sha256": "74954a5f5aac9ce380c1859a971b73963485d1b8c9895e74ae5c9f83c0e22ddd",
+      "files_sha256": {
+        "enc_7z_mhe.7z": "74954a5f5aac9ce380c1859a971b73963485d1b8c9895e74ae5c9f83c0e22ddd"
+      }
+    },
+    {
+      "name": "enc_7z_mhe_multi.7z",
+      "file": "enc_7z_mhe_multi.7z",
+      "files": [
+        "enc_7z_mhe_multi.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "SEVEN_ZIP_AES",
+      "header_encrypted": true,
+      "codec": "aes",
+      "codec_ids": [
+        "aes",
+        "lzma"
+      ],
+      "file_count": null,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 11600,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "7z a -t7z -mhe=on with two entries (LZMA1-compressed encrypted header)",
+      "note": "加密头编码流含 AES+LZMA1 双 coder；纯 Python sevenzip_hash 提取 hashcat 11600 哈希",
+      "sha256": "0ff56addf3a86c9e20fb756af99273ccb4df67a5cbab062cca5f2c85e583adfb",
+      "files_sha256": {
+        "enc_7z_mhe_multi.7z": "0ff56addf3a86c9e20fb756af99273ccb4df67a5cbab062cca5f2c85e583adfb"
+      }
+    },
+    {
+      "name": "enc_rar5_hp.rar",
+      "file": "enc_rar5_hp.rar",
+      "files": [
+        "enc_rar5_hp.rar"
+      ],
+      "format": "RAR5",
+      "encryption": "RAR5",
+      "header_encrypted": true,
+      "codec": null,
+      "codec_ids": [],
+      "file_count": null,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "TestPass123",
+      "expected_hashcat_mode": 13000,
+      "expected_judgment": "ENCRYPTED",
+      "generation": "WinRAR 7.00 rar.exe -ma5 -hp (encrypted header)",
+      "note": null,
+      "sha256": "30b40941c8c1a38163413d20ca41aa4bf3f8d4c74a167373cf4fd37e24f59552",
+      "files_sha256": {
+        "enc_rar5_hp.rar": "30b40941c8c1a38163413d20ca41aa4bf3f8d4c74a167373cf4fd37e24f59552"
+      }
+    },
+    {
+      "name": "nested_outer.zip",
+      "file": "nested_outer.zip",
+      "files": [
+        "nested_outer.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "zip containing encrypted inner zip (nested fixture)",
+      "note": null,
+      "sha256": "5a6e0518f62ee8ebb6ccd136f26d90fe66b07ac301c257d0306d90c07c7adbac",
+      "files_sha256": {
+        "nested_outer.zip": "5a6e0518f62ee8ebb6ccd136f26d90fe66b07ac301c257d0306d90c07c7adbac"
+      }
+    },
+    {
+      "name": "names_windows.zip",
+      "file": "names_windows.zip",
+      "files": [
+        "names_windows.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 5,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "zip with Windows illegal/reserved/trailing/case-conflict names",
+      "note": null,
+      "sha256": "86df2d3cad22439c25b7d7862b48ac42ee982f2a381b6b9904f4a5bf22b2b41f",
+      "files_sha256": {
+        "names_windows.zip": "86df2d3cad22439c25b7d7862b48ac42ee982f2a381b6b9904f4a5bf22b2b41f"
+      }
+    },
+    {
+      "name": "long_path.zip",
+      "file": "long_path.zip",
+      "files": [
+        "long_path.zip"
+      ],
+      "format": "ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "deflate",
+      "codec_ids": [
+        "deflate"
+      ],
+      "file_count": 1,
+      "quarantine_reason": null,
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "UNENCRYPTED",
+      "generation": "zip with 240-char filename entry",
+      "note": null,
+      "sha256": "4c8d2f631d0e544e0b7751f2cd5dc76a29e73a0d2627c2b9b536770156eb37bf",
+      "files_sha256": {
+        "long_path.zip": "4c8d2f631d0e544e0b7751f2cd5dc76a29e73a0d2627c2b9b536770156eb37bf"
+      }
+    },
+    {
+      "name": "zstd_thirdparty.7z",
+      "file": "zstd_thirdparty.7z",
+      "files": [
+        "zstd_thirdparty.7z"
+      ],
+      "format": "SEVEN_ZIP",
+      "encryption": "NONE",
+      "header_encrypted": false,
+      "codec": "zstd",
+      "codec_ids": [
+        "zstd"
+      ],
+      "file_count": 1,
+      "quarantine_reason": "UNSUPPORTED_CODEC",
+      "extension_mismatch": false,
+      "no_suffix": false,
+      "duplicate_of": null,
+      "real_password": "",
+      "expected_hashcat_mode": null,
+      "expected_judgment": "QUARANTINED",
+      "generation": "synthetic 7z header with third-party ZSTD codec (isolate only)",
+      "note": "第三方 zstd 7z 只识别隔离，不承诺恢复",
+      "sha256": "b3f0e11734c62c164e267e364b4784884b2381a4b0d56dcf673345db44c5d1e8",
+      "files_sha256": {
+        "zstd_thirdparty.7z": "b3f0e11734c62c164e267e364b4784884b2381a4b0d56dcf673345db44c5d1e8"
+      }
+    }
+  ]
+}
