@@ -661,6 +661,8 @@ class TerminalState:
         self.scanned = 0
         self.discovered = 0
         self.total_archives = 0
+        self.known_archive_ids: set[str] = set()
+        self.paused: bool = False
         self.solved_archives: set[str] = set()
         self.quarantined_archives: set[str] = set()
         self.suspended_archives: set[str] = set()
@@ -990,6 +992,17 @@ class TerminalDashboard:
             state.third_party_note = ""
             state.stage_engine = state.engine
             state.seen_stage_ids = set()
+            state.solved_archives.clear()
+            state.quarantined_archives.clear()
+            state.suspended_archives.clear()
+            state.duplicate_archives.clear()
+            state.unsolved_archives.clear()
+            state.known_archive_ids.clear()
+            state.total_archives = 0
+            state.scanned = 0
+            state.discovered = 0
+            state.downgrade_notice = ""
+            state.paused = False
             state.clear_stations()
             state.add_log("INFO", f"运行开始 {event.run_id}", occurred_at=occurred_at)
             return
@@ -1072,13 +1085,24 @@ class TerminalDashboard:
                 )
             return
         if isinstance(event, ArchiveDiscovered):
-            state.total_archives += 1
-            state.unsolved_archives.add(event.archive_id)
+            first_seen = event.archive_id not in state.known_archive_ids
+            state.known_archive_ids.add(event.archive_id)
+            state.total_archives = max(state.total_archives, len(state.known_archive_ids))
+            # 重扫解封（QUARANTINED → READY）时从隔离集合移回未解集合；已解归档不重回未解
+            state.quarantined_archives.discard(event.archive_id)
+            if event.archive_id not in state.solved_archives:
+                state.unsolved_archives.add(event.archive_id)
             name = _basename(event.paths[0]) if event.paths else event.archive_id
             fmt = getattr(event.format, "value", event.format)
-            state.add_log("INFO", f"发现归档 {name} [{fmt}]", occurred_at=occurred_at)
+            state.add_log(
+                "INFO",
+                f"发现归档 {name} [{fmt}]" if first_seen else f"重扫归档 {name} [{fmt}]，回到待破解队列",
+                occurred_at=occurred_at,
+            )
             return
         if isinstance(event, ArchiveQuarantined):
+            state.known_archive_ids.add(event.archive_id)
+            state.total_archives = max(state.total_archives, len(state.known_archive_ids))
             state.quarantined_archives.add(event.archive_id)
             state.unsolved_archives.discard(event.archive_id)
             reason = getattr(event.reason, "value", event.reason)
@@ -1370,6 +1394,9 @@ class TerminalDashboard:
                     message if message.startswith("已自动降档") else "已自动降档：" + message
                 )
             if event.code == "SPACE_INSUFFICIENT":
+                if event.detail:
+                    state.suspended_archives.add(str(event.detail))
+                    state.unsolved_archives.discard(str(event.detail))
                 state.add_log(
                     "WARN",
                     f"空间不足挂起：{event.message}",
@@ -1472,6 +1499,8 @@ class TerminalDashboard:
                 break
         else:
             chosen = fit_display_width(candidates[-1], width, pad=False)
+        if state.paused:
+            chosen = fit_display_width(chosen + " ⏸已暂停", width, pad=False)
         return _colorize(chosen, "1;36", ansi=ansi)
 
     def _pass_lines(self, ansi: bool, width: int) -> list[str]:
@@ -2604,6 +2633,9 @@ def format_run_summary(summary: Any, state: TerminalState | None = None) -> str:
         f"耗时={format_duration(elapsed)} 深挖={'开启' if deep else '未开启'} "
         f"引擎={ENGINE_LABELS.get(str(engine), str(engine))}",
     ])
+    deep_sources_skipped = int(get("deep_sources_skipped", 0) or 0)
+    if deep_sources_skipped > 0:
+        lines.append(f"深挖跳过来源: {deep_sources_skipped} 个（读取失败已跳过）")
     if isinstance(delete_report, Mapping) and delete_report.get("summary_text"):
         lines.append(str(delete_report["summary_text"]))
     third_party_note = str(get("third_party_note", "") or "")
@@ -2631,7 +2663,7 @@ class ControlAction:
 
 
 class KeyboardController:
-    """键盘控制：p 暂停/继续，q 安全退出；运行中禁止切档。"""
+    """键盘控制：p 暂停/继续，q 安全退出；allow_tier_switch=True 时 1/2/3 可切档（cli 运行主循环启用）。"""
 
     def __init__(
         self,

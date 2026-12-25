@@ -153,30 +153,39 @@ class _CachedSource:
 
 
 class _ScoreSpiller:
-    """分块累计 score，溢写到临时 run 文件，再堆归并；内存受 chunk_limit 约束。"""
+    """分块累计 score，溢写到临时 run 文件，再按密码 K 路归并累加后按分数排序。
+
+    每个 run 内按 password 字节序排序；finish 先以 password 为键 K 路归并，
+    把跨 run 的同密码分数全部相加，再按 (-score, password) 分块外排输出。
+    内存占用仍受 chunk_limit 约束，不会因 chunk_limit 触发而把同密码拆成多条。
+    """
 
     def __init__(self, temp_dir: Path, chunk_limit: int) -> None:
         self.temp_dir = temp_dir
         self.chunk_limit = max(100, int(chunk_limit))
         self._entries: dict[bytes, float] = {}
         self._runs: list[Path] = []
+        self._rank_runs: list[Path] = []
 
     def add(self, password: bytes, score: float) -> None:
         self._entries[password] = self._entries.get(password, 0.0) + float(score)
         if len(self._entries) >= self.chunk_limit:
             self._spill()
 
-    def _spill(self) -> None:
-        if not self._entries:
-            return
-        # 小内存下按分数降序、密码字节序升序写 run，合并时仍会跨 run 再相加同密码
-        items = sorted(self._entries.items(), key=lambda item: (-item[1], item[0]))
-        run_path = self.temp_dir / f"run-{len(self._runs):05d}.bin"
-        with run_path.open("wb") as handle:
+    def _write_run(self, path: Path, items: Sequence[tuple[bytes, float]]) -> None:
+        with path.open("wb") as handle:
             for password, score in items:
                 handle.write(struct.pack("<I", len(password)))
                 handle.write(password)
                 handle.write(struct.pack("<d", score))
+
+    def _spill(self) -> None:
+        if not self._entries:
+            return
+        # 第一层 run：按密码字节序排序，供 K 路按密码归并聚合
+        items = sorted(self._entries.items(), key=lambda item: item[0])
+        run_path = self.temp_dir / f"run-{len(self._runs):05d}.bin"
+        self._write_run(run_path, items)
         self._runs.append(run_path)
         self._entries = {}
 
@@ -198,11 +207,42 @@ class _ScoreSpiller:
         finally:
             handle.close()
 
-    def finish(self) -> Iterator[tuple[bytes, float]]:
-        self._spill()
-        if not self._runs:
-            return iter(())
+    def _merge_by_password(self) -> Iterator[tuple[bytes, float]]:
+        """K 路归并：以 password 为键，相同密码跨 run 的分数相加。"""
         iterators = [self._open_run(path) for path in self._runs]
+        heap: list[tuple[bytes, float, int]] = []
+
+        def advance(index: int) -> None:
+            try:
+                password, score = next(iterators[index])
+            except StopIteration:
+                return
+            heapq.heappush(heap, (password, score, index))
+
+        for index in range(len(iterators)):
+            advance(index)
+
+        def merged() -> Iterator[tuple[bytes, float]]:
+            try:
+                while heap:
+                    password, score, index = heapq.heappop(heap)
+                    total = score
+                    advance(index)
+                    while heap and heap[0][0] == password:
+                        _same_password, next_score, next_index = heapq.heappop(heap)
+                        total += next_score
+                        advance(next_index)
+                    yield password, total
+            finally:
+                for iterator in iterators:
+                    close = getattr(iterator, "close", None)
+                    if close is not None:
+                        close()
+
+        return merged()
+
+    def _merge_ranked(self) -> Iterator[tuple[bytes, float]]:
+        iterators = [self._open_run(path) for path in self._rank_runs]
         heap: list[tuple[float, bytes, int]] = []
         for index, iterator in enumerate(iterators):
             try:
@@ -215,23 +255,12 @@ class _ScoreSpiller:
             try:
                 while heap:
                     negative_score, password, index = heapq.heappop(heap)
-                    total = -negative_score
+                    yield password, -negative_score
                     try:
                         next_password, next_score = next(iterators[index])
                         heapq.heappush(heap, (-next_score, next_password, index))
                     except StopIteration:
                         pass
-                    while heap and heap[0][1] == password:
-                        neg2, _same, index2 = heapq.heappop(heap)
-                        total += -neg2
-                        try:
-                            next_password2, next_score2 = next(iterators[index2])
-                            heapq.heappush(
-                                heap, (-next_score2, next_password2, index2)
-                            )
-                        except StopIteration:
-                            pass
-                    yield password, total
             finally:
                 for iterator in iterators:
                     close = getattr(iterator, "close", None)
@@ -239,6 +268,29 @@ class _ScoreSpiller:
                         close()
 
         return merged()
+
+    def finish(self) -> Iterator[tuple[bytes, float]]:
+        self._spill()
+        if not self._runs:
+            return iter(())
+        # 先按密码聚合去重；聚合结果按 (-score, password) 分块外排，保持内存有界
+        bucket: list[tuple[bytes, float]] = []
+        for password, total in self._merge_by_password():
+            bucket.append((password, total))
+            if len(bucket) >= self.chunk_limit:
+                bucket.sort(key=lambda item: (-item[1], item[0]))
+                rank_path = self.temp_dir / f"rank-{len(self._rank_runs):05d}.bin"
+                self._write_run(rank_path, bucket)
+                self._rank_runs.append(rank_path)
+                bucket = []
+        if bucket:
+            bucket.sort(key=lambda item: (-item[1], item[0]))
+            rank_path = self.temp_dir / f"rank-{len(self._rank_runs):05d}.bin"
+            self._write_run(rank_path, bucket)
+            self._rank_runs.append(rank_path)
+        if not self._rank_runs:
+            return iter(())
+        return self._merge_ranked()
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +359,54 @@ class PasswordLibrary:
         os.replace(temp, self.index_path)
         self._index = dict(payload)
 
+    def migrate_legacy_inbox_segments(self, *, runlog: Any | None = None) -> int:
+        """迁移清理旧库中含 inbox 来源的 segments / library_index.json。
+
+        返回被清除的旧段文件数量；无 legacy inbox 来源时返回 0。
+        """
+        raw_sources = self._index.get("sources", [])
+        if not isinstance(raw_sources, list):
+            return 0
+        has_inbox = any(
+            isinstance(item, Mapping) and str(item.get("kind") or "").lower() == "inbox"
+            for item in raw_sources
+        )
+        if not has_inbox:
+            return 0
+        removed_segments = 0
+        if self.segments_dir.is_dir():
+            for seg_file in list(self.segments_dir.glob("*.zst")):
+                if seg_file.is_file():
+                    try:
+                        seg_file.unlink()
+                        removed_segments += 1
+                    except OSError:
+                        pass
+        if self.index_path.is_file():
+            try:
+                self.index_path.unlink()
+            except OSError:
+                pass
+        old_seg_meta = self._index.get("segments", [])
+        db_removed = 0
+        if self.store is not None and not getattr(self.store, "_readonly", False):
+            res = self.store.clear_segments(backup=True)
+            db_removed = int(res.get("deleted_segments", 0) or 0)
+        cleared_count = max(removed_segments, db_removed, len(old_seg_meta) if isinstance(old_seg_meta, list) else 0)
+        self._index = {}
+        self._source_cache.clear()
+        if runlog is not None:
+            runlog.log(
+                "WARNING",
+                "password_db",
+                f"迁移清理旧库中含 inbox 来源的密码段：清除 {cleared_count} 段（inbox 候选永不入库）",
+                stage="library-migrate",
+                cleared_segments=cleared_count,
+                removed_files=removed_segments,
+                db_removed=db_removed,
+            )
+        return cleared_count
+
     def build(
         self,
         sources: Sequence[LibrarySourceSpec],
@@ -315,6 +415,11 @@ class PasswordLibrary:
         force: bool = False,
     ) -> LibraryBuildResult:
         zstd = _require_zstd()
+        self.migrate_legacy_inbox_segments()
+        # 铁律：候选库 segments 只允许 pass 与已破解（known）来源，禁止 inbox 候选入库
+        allowed_sources = [
+            spec for spec in sources if str(spec.kind or "").lower() != "inbox"
+        ]
         started = time.monotonic()
         cap = self.hot_cap if hot_cap is None else int(hot_cap)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -327,7 +432,7 @@ class PasswordLibrary:
         processed = 0
         reused = 0
         try:
-            for spec in sources:
+            for spec in allowed_sources:
                 signature = spec.signature()
                 cached = self._source_cache.get(spec.key)
                 if (
@@ -656,15 +761,20 @@ def export_candidate_library(
     space_margin_bytes: int = 16 * 1024 * 1024,
     now: datetime | None = None,
 ) -> ExportResult:
-    """流式导出整个候选密码库（原始字节保真，一行一个，不载入内存，永不覆盖）。"""
+    """流式导出整个候选密码库（含库内 pass 来源 + segments + cold，原始字节保真，永不覆盖）。"""
     exports_path = Path(exports_dir)
     segments = library.segments()
     cold_file = library._index.get("cold_file")
     has_cold = bool(cold_file and (library.data_dir / str(cold_file)).is_file())
-    if not segments and not has_cold:
+    pass_count = (
+        int(library.store.count_pass_candidates())
+        if library.store is not None and hasattr(library.store, "count_pass_candidates")
+        else 0
+    )
+    if not segments and not has_cold and pass_count <= 0:
         return ExportResult(scope="candidates", path=None, count=0, size_bytes=0, empty=True)
-    total_hint = max(0, int(library.total_count))
-    estimated = estimate_library_uncompressed_bytes(library)
+    total_hint = max(0, int(library.total_count)) + pass_count
+    estimated = estimate_library_uncompressed_bytes(library) + pass_count * 12
     probe_dir = exports_path
     while not probe_dir.exists() and probe_dir.parent != probe_dir:
         probe_dir = probe_dir.parent
@@ -689,15 +799,32 @@ def export_candidate_library(
     temp_path = target_path.with_suffix(".txt.tmp")
     count = 0
     size_bytes = 0
+    seen_pass: set[bytes] = set()
     try:
         with open(temp_path, "wb") as handle:
-            for password in library.iter_layer("full"):
-                line = bytes(password) + b"\n"
-                handle.write(line)
-                count += 1
-                size_bytes += len(line)
-                if progress_cb is not None and count % 10000 == 0:
-                    progress_cb(count, total_hint)
+            if pass_count > 0 and library.store is not None:
+                for password in library.store.iter_pass_candidates():
+                    raw = bytes(password)
+                    if raw in seen_pass:
+                        continue
+                    seen_pass.add(raw)
+                    line = raw + b"\n"
+                    handle.write(line)
+                    count += 1
+                    size_bytes += len(line)
+                    if progress_cb is not None and count % 10000 == 0:
+                        progress_cb(count, total_hint)
+            if segments or has_cold:
+                for password in library.iter_layer("full"):
+                    raw = bytes(password)
+                    if raw in seen_pass:
+                        continue
+                    line = raw + b"\n"
+                    handle.write(line)
+                    count += 1
+                    size_bytes += len(line)
+                    if progress_cb is not None and count % 10000 == 0:
+                        progress_cb(count, total_hint)
         if count == 0:
             temp_path.unlink(missing_ok=True)
             return ExportResult(scope="candidates", path=None, count=0, size_bytes=0, empty=True)
@@ -774,6 +901,132 @@ def export_solved_passwords(
     return ExportResult(scope="solved", path=target_path, count=count, size_bytes=size_bytes)
 
 
+@dataclass(frozen=True, slots=True)
+class ClearResult:
+    scope: str
+    removed_entries: int
+    removed_files: int
+    removed_db_rows: int = 0
+    backup_path: Path | None = None
+    empty: bool = False
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "removed_entries": self.removed_entries,
+            "removed_files": self.removed_files,
+            "removed_db_rows": self.removed_db_rows,
+            "backup_path": str(self.backup_path) if self.backup_path is not None else None,
+            "empty": self.empty,
+            "error": self.error,
+        }
+
+
+def inspect_candidate_library(library: PasswordLibrary) -> dict[str, int]:
+    """统计候选密码库当前条目数、段/索引文件数、数据库 segments 表行数与 pass_candidates 行数。"""
+    seg_entries = sum(int(seg.get("entry_count", 0) or 0) for seg in library.segments())
+    seg_total = max(int(library.total_count), seg_entries)
+    pass_count = (
+        int(library.store.count_pass_candidates())
+        if library.store is not None and hasattr(library.store, "count_pass_candidates")
+        else 0
+    )
+    entries = max(seg_total, pass_count)
+    file_count = 0
+    if library.segments_dir.is_dir():
+        file_count += sum(1 for item in library.segments_dir.glob("*.zst") if item.is_file())
+    if library.index_path.is_file():
+        file_count += 1
+    db_segments = len(library.store.list_segments()) if library.store is not None else 0
+    return {
+        "entries": entries,
+        "files": file_count,
+        "db_segments": db_segments,
+        "pass_count": pass_count,
+    }
+
+
+def clear_candidate_library(
+    library: PasswordLibrary,
+    *,
+    backup_store: bool = True,
+    runlog: Any | None = None,
+) -> ClearResult:
+    """清空候选密码库（pass_candidates 表、segments/*.zst、library_index.json 及 segments 表），不影响 pass/ 与 inbox/。"""
+    stats = inspect_candidate_library(library)
+    if stats["files"] <= 0 and stats["db_segments"] <= 0 and stats["pass_count"] <= 0:
+        return ClearResult(
+            scope="candidates",
+            removed_entries=0,
+            removed_files=0,
+            removed_db_rows=0,
+            empty=True,
+        )
+
+    removed_files = 0
+    removed_db_rows = 0
+    backup_path: Path | None = None
+    do_backup = backup_store
+    try:
+        if library.segments_dir.is_dir():
+            for seg_file in list(library.segments_dir.glob("*.zst")):
+                if seg_file.is_file():
+                    seg_file.unlink()
+                    removed_files += 1
+            try:
+                if not any(library.segments_dir.iterdir()):
+                    library.segments_dir.rmdir()
+            except OSError:
+                pass
+        if library.index_path.is_file():
+            library.index_path.unlink()
+            removed_files += 1
+        library._index = {}
+        library._source_cache.clear()
+        if library.store is not None and stats["pass_count"] > 0:
+            pass_res = library.store.clear_pass_candidates(backup=do_backup)
+            removed_db_rows += int(pass_res.get("deleted_pass", 0) or 0)
+            if do_backup and pass_res.get("backup_path"):
+                backup_path = Path(str(pass_res["backup_path"]))
+                do_backup = False
+        if library.store is not None and stats["db_segments"] > 0:
+            db_res = library.store.clear_segments(backup=do_backup)
+            removed_db_rows += int(db_res.get("deleted_segments", 0) or 0)
+            if do_backup and db_res.get("backup_path"):
+                backup_path = Path(str(db_res["backup_path"]))
+    except Exception as exc:
+        return ClearResult(
+            scope="candidates",
+            removed_entries=stats["entries"],
+            removed_files=removed_files,
+            removed_db_rows=removed_db_rows,
+            backup_path=backup_path,
+            empty=False,
+            error=f"清空候选密码库失败：{exc}",
+        )
+
+    if runlog is not None:
+        runlog.log(
+            "INFO",
+            "password_db",
+            "候选密码库已清空",
+            scope="candidates",
+            removed_entries=stats["entries"],
+            removed_files=removed_files,
+            removed_db_rows=removed_db_rows,
+            backup_path=str(backup_path) if backup_path is not None else None,
+        )
+    return ClearResult(
+        scope="candidates",
+        removed_entries=stats["entries"],
+        removed_files=removed_files,
+        removed_db_rows=removed_db_rows,
+        backup_path=backup_path,
+        empty=False,
+    )
+
+
 __all__ = [
     "SEGMENT_BOUNDS_DEFAULT",
     "SOURCE_WEIGHTS",
@@ -782,7 +1035,10 @@ __all__ = [
     "LibraryBuildResult",
     "PasswordLibrary",
     "ExportResult",
+    "ClearResult",
     "estimate_library_uncompressed_bytes",
     "export_candidate_library",
     "export_solved_passwords",
+    "inspect_candidate_library",
+    "clear_candidate_library",
 ]

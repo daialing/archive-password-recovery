@@ -400,7 +400,9 @@ class SpeedCalibrator:
         candidates = max(1, int(candidate_count))
         salts = max(1, int(salt_count))
         elapsed = max(0.001, float(elapsed_seconds))
-        speed = candidates / elapsed
+        # 单盐速度 = 候选数 × 盐数 ÷ 实测耗时；estimate_seconds 用 候选数 × 盐数 ÷ 单盐速度
+        # 与之自洽（salt_count=4 时不再出现 4 倍高估）。
+        speed = candidates * salts / elapsed
         estimate = SpeedEstimate(
             hashcat_mode=int(hashcat_mode),
             single_salt_speed=speed,

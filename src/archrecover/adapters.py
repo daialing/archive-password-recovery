@@ -31,7 +31,9 @@ from .errors import (
 )
 from .probe import (
     SEVEN_ZIP_CODEC_NAME_BY_INT,
+    CombinedVolumeWorkspace,
     detect_magic_format,
+    is_legacy_zip_volumes,
     read_head_bytes,
 )
 from .sevenzip_hash import SevenZipHashError, extract_7z_hash
@@ -537,17 +539,18 @@ class SevenZipAdapter:
         timeout: float | None = 120,
     ) -> list[dict[str, str]]:
         exe = self._require_exe()
-        archive_path = self._archive_path(archive)
         password_args, secrets = self._password_args(password)
-        command = [str(exe), "l", "-slt", "-sccUTF-8", *password_args, str(archive_path)]
-        result = run_process(
-            command,
-            timeout=timeout,
-            cancel_event=cancel_event,
-            runlog=self.runlog,
-            tool_name="7z",
-            secrets=secrets,
-        )
+        with CombinedVolumeWorkspace() as workspace:
+            archive_path = workspace.prepare(archive)
+            command = [str(exe), "l", "-slt", "-sccUTF-8", *password_args, str(archive_path)]
+            result = run_process(
+                command,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                runlog=self.runlog,
+                tool_name="7z",
+                secrets=secrets,
+            )
         if result.exit_code != 0:
             raise ToolFailedError(
                 f"7-Zip 列表失败：exit={result.exit_code}",
@@ -570,17 +573,18 @@ class SevenZipAdapter:
         timeout: float | None = 600,
     ) -> bool:
         exe = self._require_exe()
-        archive_path = self._archive_path(archive)
         password_args, secrets = self._password_args(password)
-        command = [str(exe), "t", "-y", "-sccUTF-8", *password_args, str(archive_path)]
-        result = run_process(
-            command,
-            timeout=timeout,
-            cancel_event=cancel_event,
-            runlog=self.runlog,
-            tool_name="7z",
-            secrets=secrets,
-        )
+        with CombinedVolumeWorkspace() as workspace:
+            archive_path = workspace.prepare(archive)
+            command = [str(exe), "t", "-y", "-sccUTF-8", *password_args, str(archive_path)]
+            result = run_process(
+                command,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                runlog=self.runlog,
+                tool_name="7z",
+                secrets=secrets,
+            )
         if result.timed_out or result.cancelled:
             return False
         return result.exit_code == 0
@@ -595,27 +599,28 @@ class SevenZipAdapter:
         timeout: float | None = 3600,
     ) -> ProcessResult:
         exe = self._require_exe()
-        archive_path = self._archive_path(archive)
         dest = Path(destination)
         dest.mkdir(parents=True, exist_ok=True)
         password_args, secrets = self._password_args(password)
-        command = [
-            str(exe),
-            "x",
-            "-y",
-            "-sccUTF-8",
-            f"-o{dest}",
-            *password_args,
-            str(archive_path),
-        ]
-        result = run_process(
-            command,
-            timeout=timeout,
-            cancel_event=cancel_event,
-            runlog=self.runlog,
-            tool_name="7z",
-            secrets=secrets,
-        )
+        with CombinedVolumeWorkspace() as workspace:
+            archive_path = workspace.prepare(archive)
+            command = [
+                str(exe),
+                "x",
+                "-y",
+                "-sccUTF-8",
+                f"-o{dest}",
+                *password_args,
+                str(archive_path),
+            ]
+            result = run_process(
+                command,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                runlog=self.runlog,
+                tool_name="7z",
+                secrets=secrets,
+            )
         if result.exit_code != 0:
             raise ExtractionError(
                 f"7-Zip 解压失败：exit={result.exit_code}",
@@ -642,29 +647,30 @@ class SevenZipAdapter:
     ) -> ProcessResult:
         """按单条目提取，-spd 精确匹配，避免 Windows 大小写冲突/非法名覆盖丢文件。"""
         exe = self._require_exe()
-        archive_path = self._archive_path(archive)
         dest = Path(destination)
         dest.mkdir(parents=True, exist_ok=True)
         password_args, secrets = self._password_args(password)
-        command = [
-            str(exe),
-            "x",
-            "-y",
-            "-spd",
-            "-sccUTF-8",
-            f"-o{dest}",
-            *password_args,
-            str(archive_path),
-            entry_name,
-        ]
-        result = run_process(
-            command,
-            timeout=timeout,
-            cancel_event=cancel_event,
-            runlog=self.runlog,
-            tool_name="7z",
-            secrets=secrets,
-        )
+        with CombinedVolumeWorkspace() as workspace:
+            archive_path = workspace.prepare(archive)
+            command = [
+                str(exe),
+                "x",
+                "-y",
+                "-spd",
+                "-sccUTF-8",
+                f"-o{dest}",
+                *password_args,
+                str(archive_path),
+                entry_name,
+            ]
+            result = run_process(
+                command,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                runlog=self.runlog,
+                tool_name="7z",
+                secrets=secrets,
+            )
         if result.exit_code != 0:
             raise ExtractionError(
                 f"7-Zip 单条目解压失败：exit={result.exit_code}",
@@ -806,11 +812,12 @@ class JohnAdapter:
     ) -> str:
         if isinstance(archive, (str, Path)):
             archive_path = Path(archive)
+            archive_paths: list[Path] = [archive_path]
         else:
-            paths = [Path(item) for item in archive]
-            if not paths:
+            archive_paths = [Path(item) for item in archive]
+            if not archive_paths:
                 raise ToolFailedError("未提供归档路径", code="JOHN_EMPTY_PATH")
-            archive_path = paths[0]
+            archive_path = archive_paths[0]
         head = read_head_bytes(archive_path, 32)
         detected = detect_magic_format(head)
         if detected == ArchiveFormat.SEVEN_ZIP:
@@ -835,9 +842,16 @@ class JohnAdapter:
         if detected == ArchiveFormat.ZIP:
             extractor = self.zip2john_exe
             tool_name = "zip2john"
+            if is_legacy_zip_volumes(archive_paths):
+                # 旧式分卷 ZIP：按 .z01 < ... < .zip 卷序拼接成临时单文件后提取哈希
+                workspace = CombinedVolumeWorkspace()
+                archive_path = workspace.prepare(archive_paths)
+            else:
+                workspace = None
         elif detected in (ArchiveFormat.RAR3, ArchiveFormat.RAR5):
             extractor = self.rar2john_exe
             tool_name = "rar2john"
+            workspace = None
         else:
             raise ToolFailedError(
                 f"John 提取器不支持该格式：{archive_path}",
@@ -845,18 +859,24 @@ class JohnAdapter:
                 details={"archive": str(archive_path)},
             )
         if not extractor.is_file():
+            if workspace is not None:
+                workspace.close()
             raise ToolMissingError(
                 f"John 提取器缺失：{extractor}",
                 code="JOHN_EXTRACTOR_MISSING",
                 details={"path": str(extractor)},
             )
-        result = run_process(
-            [extractor, str(archive_path)],
-            timeout=timeout,
-            cancel_event=cancel_event,
-            runlog=self.runlog,
-            tool_name=tool_name,
-        )
+        try:
+            result = run_process(
+                [extractor, str(archive_path)],
+                timeout=timeout,
+                cancel_event=cancel_event,
+                runlog=self.runlog,
+                tool_name=tool_name,
+            )
+        finally:
+            if workspace is not None:
+                workspace.close()
         hashes = normalize_john_output(result.stdout_text)
         if result.exit_code != 0 and not hashes:
             raise ToolFailedError(
@@ -1428,6 +1448,8 @@ class DirectCracker:
         cancel_event: threading.Event | None = None,
         timeout_per_try: float = 15.0,
         worker_count: int = 1,
+        worker_limit_fn: Callable[[], int] | None = None,
+        pause_wait: Callable[[], bool] | None = None,
         status_callback: Callable[[dict[str, Any]], None] | None = None,
         timeout: float | None = None,
     ) -> DirectResult:
@@ -1480,6 +1502,19 @@ class DirectCracker:
             local_attempts = 0
             last_emit = 0.0
             while not stop.is_set():
+                if pause_wait is not None:
+                    # 暂停闸门：安全点挂起（当前候选已测试完毕，无在途 7z 子进程）
+                    if not pause_wait():
+                        cancelled_flag["value"] = True
+                        stop.set()
+                        return
+                if worker_limit_fn is not None:
+                    # 自动降档/切档后多余 worker 在安全点退出（升级后新 worker 数于下一阶段生效）
+                    try:
+                        if worker_index > max(1, int(worker_limit_fn())):
+                            return
+                    except Exception:
+                        pass
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled_flag["value"] = True
                     stop.set()

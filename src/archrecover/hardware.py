@@ -11,6 +11,7 @@ import os
 import platform
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -953,6 +954,14 @@ class AutoDowngradeController:
         self._safe_since: float | None = None
         self._last_reasons: tuple[str, ...] = ()
 
+    def sync_mode(self, mode: PerformanceMode | str) -> None:
+        """用户手动切档后同步控制器当前档位（清空滞回计时，不触发报警）。"""
+        resolved = mode_from_string(mode)
+        if resolved != self.mode:
+            self.mode = resolved
+            self._safe_since = None
+            self._last_reasons = ()
+
     def evaluate(
         self,
         *,
@@ -1017,6 +1026,98 @@ class AutoDowngradeController:
         return DowngradeDecision("none", self.mode, self.mode, self._last_reasons)
 
 
+class RuntimeControl:
+    """运行期共享控制：有效档位（手动切档/自动降档）与暂停闸门。
+
+    - selected_mode：用户在本次运行中选定的档位（不写回持久配置）；
+    - effective_mode：实际生效档位（自动降档/回升时变化）；
+    - 暂停闸门：p 键清事件进入暂停，恢复时置位；等待期间可被 cancel 事件打断。
+    """
+
+    def __init__(
+        self,
+        initial_mode: PerformanceMode | str = PerformanceMode.BALANCED,
+        *,
+        cancel_event: Any | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._selected_mode = mode_from_string(initial_mode)
+        self._effective_mode = self._selected_mode
+        self._auto_active = False
+        self._auto_reason = ""
+        self._resume_event = threading.Event()
+        self._resume_event.set()
+        self.cancel_event = cancel_event
+
+    def selected_mode(self) -> PerformanceMode:
+        with self._lock:
+            return self._selected_mode
+
+    def effective_mode(self) -> PerformanceMode:
+        with self._lock:
+            return self._effective_mode
+
+    def auto_active(self) -> bool:
+        with self._lock:
+            return self._auto_active
+
+    def auto_reason(self) -> str:
+        with self._lock:
+            return self._auto_reason
+
+    def set_selected_mode(self, mode: PerformanceMode | str) -> tuple[PerformanceMode, PerformanceMode]:
+        with self._lock:
+            old = self._effective_mode
+            new = mode_from_string(mode)
+            self._selected_mode = new
+            self._effective_mode = new
+            self._auto_active = False
+            self._auto_reason = ""
+            return old, new
+
+    def apply_auto_mode(
+        self, mode: PerformanceMode | str, reason: str = ""
+    ) -> tuple[PerformanceMode, PerformanceMode]:
+        with self._lock:
+            old = self._effective_mode
+            new = mode_from_string(mode)
+            self._effective_mode = new
+            self._auto_active = new != self._selected_mode
+            self._auto_reason = reason if self._auto_active else ""
+            return old, new
+
+    def is_paused(self) -> bool:
+        return not self._resume_event.is_set()
+
+    def set_paused(self, paused: bool) -> None:
+        if paused:
+            self._resume_event.clear()
+        else:
+            self._resume_event.set()
+
+    def wait_until_resumed(self, cancel_event: Any | None = None) -> bool:
+        """阻塞至恢复；若等待期间收到取消事件返回 False。"""
+        while not self._resume_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            self._resume_event.wait(0.05)
+        return not (cancel_event is not None and cancel_event.is_set())
+
+
+def tier_parameters_for(mode: PerformanceMode | str, logical: int | None = None) -> dict[str, int]:
+    """按档位返回真实生效参数（worker 数 / hashcat -w / 解压线程），供降档提示与日志使用。"""
+    resolved = mode_from_string(mode)
+    logical_cores = max(1, int(logical or os.cpu_count() or 1))
+    profile = build_tier_profile(
+        resolved, HardwareSnapshot(cpu_logical_cores=logical_cores)
+    )
+    return {
+        "worker_count": max(1, int(profile.max_workers or logical_cores)),
+        "hashcat_workload": max(1, int(profile.hashcat_workload)),
+        "extract_threads": max(1, int(profile.extract_threads)),
+    }
+
+
 __all__ = [
     "utc_now_iso",
     "TierParameters",
@@ -1032,6 +1133,8 @@ __all__ = [
     "HardwareSampler",
     "DowngradeDecision",
     "AutoDowngradeController",
+    "RuntimeControl",
+    "tier_parameters_for",
     "probe_hardware",
     "read_system_memory",
     "detect_disk_type",

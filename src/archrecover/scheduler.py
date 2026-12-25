@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import threading
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .adapters import (
     DirectCracker,
@@ -37,7 +38,7 @@ from .deep import (
     prince_candidates,
     rule_candidates,
 )
-from .inbox import InboxParser, iter_source_candidates
+from .inbox import InboxParser, file_checksum, iter_source_candidates
 from .password_db import LibrarySourceSpec, PasswordLibrary
 from .config import (
     AppConfig,
@@ -54,6 +55,7 @@ from .domain import (
 )
 from .errors import (
     ArchRecoverError,
+    CandidateSourceError,
     ConfigError,
     ExtractionError,
     StoreError,
@@ -75,7 +77,7 @@ from .events import (
     VerifyFinished,
     WarningRaised,
 )
-from .probe import direct_only_codecs, is_direct_only_archive
+from .probe import CombinedVolumeWorkspace, direct_only_codecs, is_direct_only_archive
 from .runlog import RunLog, password_summary
 from .scanner import scan_directory
 from .store import StateStore, default_db_path
@@ -160,6 +162,33 @@ def _stage_format_text(format_value: str, mode: int) -> str:
     return f"{format_value}/{mode}"
 
 
+def _bytes_sequence_version(items: Sequence[bytes]) -> str:
+    """候选/密码序列的稳定短摘要（用于深挖候选源版本化 source_ref）。"""
+    digest = hashlib.sha256()
+    for item in items:
+        raw = bytes(item)
+        digest.update(len(raw).to_bytes(4, "little"))
+        digest.update(raw)
+    return digest.hexdigest()[:12]
+
+
+def _library_sources_version(records: Any) -> str:
+    """密码库来源记录的稳定短摘要（pass/已破解内容变化则版本变化，重建压缩环境不变）。"""
+    digest = hashlib.sha256()
+    if isinstance(records, Mapping):
+        records = records.get("sources", [])
+    for record in records or ():
+        if not isinstance(record, Mapping):
+            continue
+        payload = "|".join(
+            str(record.get(key, ""))
+            for key in ("key", "kind", "entry_count", "weight", "checksum")
+        )
+        digest.update(payload.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()[:12]
+
+
 DEFAULT_DIRECT_TRY_SECONDS = 0.08
 DEFAULT_HASHCAT_STARTUP_SECONDS = 4.0
 DEFAULT_HASHCAT_GPU_SPEED = 1_000_000.0
@@ -223,25 +252,33 @@ def plan_engine(
     )
 
 
-def _tier_worker_count(config: AppConfig) -> int:
+def _tier_worker_count(config: AppConfig, mode: Any | None = None) -> int:
     logical = max(1, int(os.cpu_count() or 1))
     try:
-        mode = mode_from_string(config.run.performance_tier)
+        resolved = (
+            mode_from_string(mode)
+            if mode is not None
+            else mode_from_string(config.run.performance_tier)
+        )
     except ValueError:
-        mode = mode_from_string("balanced")
+        resolved = mode_from_string("balanced")
     profile = build_tier_profile(
-        mode, HardwareSnapshot(cpu_logical_cores=logical)
+        resolved, HardwareSnapshot(cpu_logical_cores=logical)
     )
     return max(1, int(profile.max_workers or logical))
 
 
-def _hashcat_workload(config: AppConfig) -> int:
+def _hashcat_workload(config: AppConfig, mode: Any | None = None) -> int:
     try:
-        mode = mode_from_string(config.run.performance_tier)
+        resolved = (
+            mode_from_string(mode)
+            if mode is not None
+            else mode_from_string(config.run.performance_tier)
+        )
     except ValueError:
-        mode = mode_from_string("balanced")
+        resolved = mode_from_string("balanced")
     profile = build_tier_profile(
-        mode,
+        resolved,
         HardwareSnapshot(cpu_logical_cores=max(1, int(os.cpu_count() or 1))),
     )
     return max(1, int(profile.hashcat_workload))
@@ -422,6 +459,31 @@ class _PendingArchive:
     direct_only: bool = False
 
 
+def _match_targets(
+    match: Any,
+    items: Sequence[_PendingArchive],
+    id_map: Mapping[str, _PendingArchive],
+    hash_map: Mapping[str, list[_PendingArchive]],
+    hash_map_lower: Mapping[str, list[_PendingArchive]],
+) -> list[_PendingArchive]:
+    """解析引擎命中对应的目标归档。
+
+    仅直试（direct_only）包的 hash_text 为空，必须优先用 DirectMatch.archive_id 精确复核，
+    绝不能拿密码去复核同组全部包（否则产生伪 verified_failures 与假“复核未通过”日志）。
+    """
+    match_archive_id = str(getattr(match, "archive_id", "") or "")
+    if match_archive_id and match_archive_id in id_map:
+        return [id_map[match_archive_id]]
+    hash_value = getattr(match, "hash_value", "") or ""
+    if hash_value:
+        targets = hash_map.get(hash_value)
+        if targets is None:
+            targets = hash_map_lower.get(hash_value.lower())
+        if targets is not None:
+            return list(targets)
+    return list(items)
+
+
 @dataclass(frozen=True, slots=True)
 class RunSummary:
     run_id: str
@@ -481,6 +543,7 @@ class RunSummary:
     done_reextracted: int = 0
     done_skipped: int = 0
     done_decision: str = ""
+    deep_sources_skipped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -540,6 +603,7 @@ class RunSummary:
             "delete_report": self.delete_report,
             "third_party_skipped": self.third_party_skipped,
             "third_party_note": self.third_party_note,
+            "deep_sources_skipped": self.deep_sources_skipped,
         }
 
 
@@ -685,8 +749,13 @@ class Scheduler:
         skip_scan: bool = False,
         allowed_archive_ids: set[str] | None = None,
         include_unencrypted_postprocess: bool = False,
+        runtime_control: Any | None = None,
     ) -> None:
         self.config = config
+        self.runtime_control = runtime_control
+        self._runtime_log_lock = threading.Lock()
+        self._last_logged_mode: str | None = None
+        self._pause_logged = False
         self.delete_ask_handler = delete_ask_handler
         self.backlog_handler = backlog_handler
         self.pending_extract_handler = pending_extract_handler
@@ -732,6 +801,159 @@ class Scheduler:
         self.event_bus = event_bus
         self.run_id = run_id
 
+    def _current_tier_mode(self) -> Any:
+        control = self.runtime_control
+        if control is not None:
+            try:
+                return mode_from_string(control.effective_mode())
+            except Exception:
+                pass
+        try:
+            return mode_from_string(self.config.run.performance_tier)
+        except ValueError:
+            return mode_from_string("balanced")
+
+    def _current_worker_count(self) -> int:
+        return _tier_worker_count(self.config, self._current_tier_mode())
+
+    def _current_hashcat_workload(self) -> int:
+        return _hashcat_workload(self.config, self._current_tier_mode())
+
+    def _log_tier_parameters(self, runlog: Any | None, *, stage: str | None = None) -> None:
+        """在阶段安全点记录当前生效档位与实际参数；档位变化时输出切换日志。"""
+        mode = self._current_tier_mode()
+        with self._runtime_log_lock:
+            if self._last_logged_mode == mode.value:
+                return
+        workers = self._current_worker_count()
+        workload = self._current_hashcat_workload()
+        with self._runtime_log_lock:
+            previous = self._last_logged_mode
+            if previous == mode.value:
+                return
+            self._last_logged_mode = mode.value
+        changed = previous is None or previous != mode.value
+        if runlog is None or not changed:
+            return
+        if previous is None:
+            message = (
+                f"运行档位：{mode.value}（worker={workers} hashcat_w={workload}）"
+            )
+        else:
+            message = (
+                f"运行档位切换：{previous}→{mode.value}，后续阶段生效参数 "
+                f"worker={workers} hashcat_w={workload}"
+            )
+        runlog.log(
+            "INFO",
+            "scheduler",
+            message,
+            stage="runtime-tier",
+            tier=mode.value,
+            previous_tier=previous,
+            worker_count=workers,
+            hashcat_workload=workload,
+        )
+
+    def _pause_wait(
+        self,
+        cancel_event: threading.Event | None,
+        runlog: Any | None = None,
+        *,
+        stage: str | None = None,
+    ) -> bool:
+        """安全点暂停闸门：暂停时阻塞等待恢复；等待中收到取消返回 False。"""
+        if runlog is not None:
+            # 直试候选间会频繁调用本闸门：档位变化（手动切档/自动降档）在此快速落日志
+            self._log_tier_parameters(runlog, stage=stage)
+        control = self.runtime_control
+        if control is None:
+            return not (cancel_event is not None and cancel_event.is_set())
+        if not control.is_paused():
+            return not (cancel_event is not None and cancel_event.is_set())
+        with self._runtime_log_lock:
+            should_log = not self._pause_logged
+            self._pause_logged = True
+        if should_log and runlog is not None:
+            try:
+                runlog.log(
+                    "INFO",
+                    "scheduler",
+                    "用户暂停：已到安全点，进度已落盘，等待恢复",
+                    stage=stage or "pause",
+                )
+            except Exception:
+                pass
+        ok = bool(control.wait_until_resumed(cancel_event))
+        with self._runtime_log_lock:
+            was_logged = self._pause_logged
+            self._pause_logged = False
+        if was_logged and runlog is not None:
+            try:
+                runlog.log(
+                    "INFO",
+                    "scheduler",
+                    "用户恢复运行，继续执行" if ok else "暂停期间收到退出：中止并保存断点",
+                    stage=stage or "pause",
+                )
+            except Exception:
+                pass
+        return ok
+
+    def _guarded_candidate_stream(
+        self,
+        spec: DeepStageSpec,
+        *,
+        skipped: list[dict[str, Any]],
+        warnings: list[str],
+        bus: EventBus,
+        runlog: Any | None,
+        run_id: str,
+    ) -> Any:
+        """包裹深挖候选源：读取失败（CandidateSourceError）不静默截断、不拖死其他来源。"""
+        def guarded() -> Any:
+            try:
+                iterator = iter(spec.factory())
+                for item in iterator:
+                    yield item
+            except CandidateSourceError as exc:
+                message = f"来源 {spec.source_name} 读取失败已跳过"
+                record = {
+                    "source_name": spec.source_name,
+                    "source_ref": spec.source_ref,
+                    "code": getattr(exc, "code", "CANDIDATE_SOURCE_FAILED"),
+                    "message": exc.message if hasattr(exc, "message") else str(exc),
+                }
+                skipped.append(record)
+                warnings.append(message + "：" + str(record["message"]))
+                try:
+                    runlog.log(
+                        "WARNING",
+                        "scheduler",
+                        message,
+                        stage="deep-candidates",
+                        run_id=run_id,
+                        source_ref=spec.source_ref,
+                        source_name=spec.source_name,
+                        error_code=record["code"],
+                        error=record["message"],
+                    )
+                except Exception:
+                    pass
+                try:
+                    bus.publish(
+                        ErrorRaised(
+                            code=str(record["code"]),
+                            message=message,
+                            detail=str(record["message"]),
+                            error_type="CandidateSourceError",
+                        )
+                    )
+                except Exception:
+                    pass
+
+        return guarded()
+
     def run(self, *, cancel_event: threading.Event | None = None) -> RunSummary:
         own_store = self._provided_store is None
         own_runlog = self._provided_runlog is None
@@ -760,6 +982,7 @@ class Scheduler:
         run_started_in_store = False
         warnings: list[str] = []
         errors: list[str] = []
+        deep_skipped_sources: list[dict[str, Any]] = []
         output_path: Path | None = None
         try:
             from .postprocess import resolve_output_directory
@@ -807,6 +1030,7 @@ class Scheduler:
                 target_dir=str(self.target_dir),
                 deep_enabled=self.config.run.deep_enabled,
             )
+            self._log_tier_parameters(runlog, stage="startup")
             checks = verify_toolchain(runlog=runlog)
             failed_checks = [check for check in checks if not check.ok]
             if failed_checks:
@@ -832,12 +1056,29 @@ class Scheduler:
                 runlog.log("WARNING", "config", script_warning, stage="startup")
                 bus.publish(WarningRaised(code="SCRIPT_DIR_LONG", message=script_warning))
 
+            # 迁移清理旧库中遗留的 inbox 来源 segments（inbox 候选永不入库）
+            _startup_lib = self._provided_password_library or PasswordLibrary(
+                self.data_dir,
+                store=store,
+                hot_cap=self.config.limits.password_db_hot_cap,
+            )
+            legacy_cleared = _startup_lib.migrate_legacy_inbox_segments(runlog=runlog)
+            if legacy_cleared > 0:
+                legacy_msg = (
+                    f"已清除旧库中含 inbox 来源的 {legacy_cleared} 个密码段（inbox 候选永不入库）"
+                )
+                warnings.append(legacy_msg)
+                bus.publish(WarningRaised(code="LEGACY_INBOX_SEGMENTS_CLEARED", message=legacy_msg))
+
             previous_meta = {
                 str(row["path"]): {"size": row["size"], "mtime_ns": row["mtime_ns"]}
                 for row in store.list_sources("pass")
             }
             pass_book = PassBook(self.pass_dir)
             pass_result = pass_book.sync(previous_meta)
+            changed_set = set(pass_result.changed_files)
+            changed_entries: list[tuple[bytes, str]] = []
+            unchanged_entries: list[tuple[bytes, str]] = []
             for entry in pass_result.files:
                 store.upsert_source(
                     "pass",
@@ -849,19 +1090,64 @@ class Scheduler:
                     checksum=entry.checksum,
                     ingested_at=_utc_now_iso(),
                 )
+                target_bucket = (
+                    changed_entries if entry.relative_path in changed_set else unchanged_entries
+                )
+                for candidate in entry.candidates:
+                    target_bucket.append((candidate, entry.relative_path))
+            pass_import = store.upsert_pass_candidates(
+                changed_entries,
+                unchanged_entries,
+                now=_utc_now_iso(),
+            )
+            db_pass_candidates = tuple(store.iter_pass_candidates())
+            db_pass_count = len(db_pass_candidates)
+            using_history_pass_only = bool(pass_result.is_empty and db_pass_count > 0)
             runlog.log(
                 "INFO",
                 "candidates",
-                "pass 用户密码本同步完成",
+                f"pass 用户密码本已导入数据库：新增 {pass_import['inserted']} 条，更新 {pass_import['updated']} 条，库内合计 {db_pass_count} 条",
                 stage="pass-sync",
                 file_count=len(pass_result.files),
-                candidate_count=pass_result.candidate_count,
+                file_candidate_count=pass_result.candidate_count,
+                inserted_count=pass_import["inserted"],
+                updated_count=pass_import["updated"],
+                candidate_count=db_pass_count,
+                using_history_pass_only=using_history_pass_only,
                 invalid_count=pass_result.invalid_count,
                 changed_files=list(pass_result.changed_files),
                 unchanged_files=list(pass_result.unchanged_files),
                 removed_files=list(pass_result.removed_files),
             )
-            bus.publish(RunInfoUpdated(pass_count=pass_result.candidate_count))
+            if using_history_pass_only:
+                history_note = (
+                    f"pass/ 目录当前为空，本轮使用库内历史 pass 候选（{db_pass_count} 条）"
+                )
+                warnings.append(history_note)
+                runlog.log(
+                    "INFO",
+                    "candidates",
+                    history_note,
+                    stage="pass-sync",
+                    candidate_count=db_pass_count,
+                )
+                bus.publish(WarningRaised(code="PASS_HISTORY_ONLY", message=history_note))
+            if pass_result.changed_files:
+                # pass 密码本新增/变更文件：失效未解归档在 USER_BOOK 层的已完成进度，
+                # 本轮用更新后的库内 pass 候选重扫；密码本未变化时不动进度，保留断点不重跑语义。
+                reset_count = store.reset_layer_progress_for_unsolved(
+                    CandidateLayer.USER_BOOK
+                )
+                runlog.log(
+                    "INFO",
+                    "scheduler",
+                    f"pass 密码本有新增/变更文件 {len(pass_result.changed_files)} 个，"
+                    f"已失效未解归档 USER_BOOK 进度 {reset_count} 条，本轮将用更新后的候选重扫",
+                    stage="pass-sync",
+                    changed_files=list(pass_result.changed_files),
+                    reset_progress_rows=reset_count,
+                )
+            bus.publish(RunInfoUpdated(pass_count=db_pass_count))
             for report in pass_result.invalid_reports():
                 warning = (
                     "pass 文件存在非法 UTF-8 行并已跳过："
@@ -910,7 +1196,7 @@ class Scheduler:
                     run_id=run_id,
                     event_bus=bus,
                     exclude_dirs=(self.config.paths.extract_dir,),
-                    worker_count=_tier_worker_count(self.config),
+                    worker_count=self._current_worker_count(),
                     supported_codecs=scan_supported_codecs,
                     cancel_event=cancel_event,
                 )
@@ -964,7 +1250,7 @@ class Scheduler:
                         known_hits=0,
                         pass_hits=0,
                         verified_failures=0,
-                        pass_candidates=pass_result.candidate_count,
+                        pass_candidates=db_pass_count,
                         pass_invalid_lines=pass_result.invalid_count,
                         pass_files_changed=pass_result.changed_files,
                         pass_files_unchanged=pass_result.unchanged_files,
@@ -1010,8 +1296,8 @@ class Scheduler:
                     )
                 )
 
-            if pass_result.is_empty:
-                warning = "pass/ 用户密码本为空或没有有效候选，默认轮次停止，不进入深挖层"
+            if db_pass_count == 0:
+                warning = "pass/ 用户密码本与库内 pass 候选均为空，默认轮次停止，不进入深挖层"
                 warnings.append(warning)
                 runlog.log("WARNING", "scheduler", warning, stage="pass-sync")
                 bus.publish(WarningRaised(code="PASS_EMPTY", message=warning))
@@ -1619,6 +1905,9 @@ class Scheduler:
                 if cancel_event is not None and cancel_event.is_set():
                     stopped_reason = "cancelled"
                     break
+                if not self._pause_wait(cancel_event, runlog, stage=f"pass-{group_index}"):
+                    stopped_reason = "cancelled"
+                    break
                 format_enum = items[0].archive_format
                 stage_id = f"stage-{run_id}-{group_index}"
                 stage_started_at = _utc_now_iso()
@@ -1627,7 +1916,7 @@ class Scheduler:
                     run_id,
                     CandidateLayer.USER_BOOK,
                     (format_enum,),
-                    candidate_count=pass_result.candidate_count,
+                    candidate_count=db_pass_count,
                     salt_count=len(items),
                     started_at=stage_started_at,
                 )
@@ -1637,12 +1926,14 @@ class Scheduler:
                 pass_current_name = (
                     _basename(items[0].paths[0]) if items[0].paths else items[0].archive_id
                 )
-                pass_workers = _tier_worker_count(self.config)
+                pass_workers = self._current_worker_count()
+                hashcat_workload = self._current_hashcat_workload()
+                self._log_tier_parameters(runlog, stage=stage_id)
                 if group_direct_only:
                     pass_plan = EnginePlan(
                         engine="direct",
                         direct_seconds=(
-                            pass_result.candidate_count
+                            db_pass_count
                             * len(items)
                             * DEFAULT_DIRECT_TRY_SECONDS
                             / max(1, pass_workers)
@@ -1655,7 +1946,7 @@ class Scheduler:
                 else:
                     pass_plan = plan_engine(
                         getattr(self.config.run, "engine", "auto"),
-                        pass_result.candidate_count,
+                        db_pass_count,
                         len(items),
                         worker_count=pass_workers,
                     )
@@ -1668,7 +1959,7 @@ class Scheduler:
                         stage_id=stage_id,
                         layer=CandidateLayer.USER_BOOK,
                         format_group=(format_enum,),
-                        candidate_count=pass_result.candidate_count,
+                        candidate_count=db_pass_count,
                         salt_count=len(items),
                         engine=pass_plan.engine,
                         estimate_text=pass_estimate,
@@ -1682,7 +1973,7 @@ class Scheduler:
                         target=pass_format_text,
                         current_file=pass_current_name,
                         tested=0,
-                        total=pass_result.candidate_count,
+                        total=db_pass_count,
                         detail=f"pass用户密码本 {pass_estimate}",
                     )
                 )
@@ -1695,39 +1986,51 @@ class Scheduler:
                     format=format_value,
                     hashcat_mode=mode,
                     archive_count=len(items),
-                    candidate_count=pass_result.candidate_count,
+                    candidate_count=db_pass_count,
                     chosen_engine=pass_plan.engine,
                     estimated_direct_seconds=round(pass_plan.direct_seconds, 4),
                     estimated_hashcat_seconds=round(pass_plan.hashcat_seconds, 4),
                     engine_reason=pass_plan.reason,
+                    performance_mode=self._current_tier_mode().value,
+                    worker_count=pass_workers,
+                    hashcat_workload=hashcat_workload,
                 )
                 hash_texts = [item.hash_text for item in items]
                 if pass_plan.engine == "direct":
-                    direct_archives = [
-                        {
-                            "archive_id": item.archive_id,
-                            "path": str(item.paths[0]),
-                            "name": _basename(item.paths[0]) if item.paths else item.archive_id,
-                            "hash_value": item.hash_text,
-                        }
-                        for item in items
-                        if item.paths
-                    ]
-                    direct_result = DirectCracker(runlog=runlog).crack_wordlist(
-                        direct_archives,
-                        pass_result.iter_candidates(),
-                        candidate_count=pass_result.candidate_count,
-                        cancel_event=cancel_event,
-                        timeout_per_try=15.0,
-                        worker_count=pass_workers,
-                        status_callback=_make_direct_status_handler(
-                            bus,
-                            stage_id=stage_id,
-                            candidate_total=pass_result.candidate_count,
-                            format_text=pass_format_text,
-                            current_name=pass_current_name,
-                        ),
-                    )
+                    volume_workspace = CombinedVolumeWorkspace()
+                    try:
+                        direct_archives = [
+                            {
+                                "archive_id": item.archive_id,
+                                # 旧式分卷 ZIP 按 .z01…zip 卷序拼接后交给 7z 直试
+                                "path": str(volume_workspace.prepare(item.paths)),
+                                "name": _basename(item.paths[0]) if item.paths else item.archive_id,
+                                "hash_value": item.hash_text,
+                            }
+                            for item in items
+                            if item.paths
+                        ]
+                        direct_result = DirectCracker(runlog=runlog).crack_wordlist(
+                            direct_archives,
+                            iter(db_pass_candidates),
+                            candidate_count=db_pass_count,
+                            cancel_event=cancel_event,
+                            timeout_per_try=15.0,
+                            worker_count=pass_workers,
+                            worker_limit_fn=self._current_worker_count,
+                            pause_wait=lambda: self._pause_wait(
+                                cancel_event, runlog, stage=stage_id
+                            ),
+                            status_callback=_make_direct_status_handler(
+                                bus,
+                                stage_id=stage_id,
+                                candidate_total=db_pass_count,
+                                format_text=pass_format_text,
+                                current_name=pass_current_name,
+                            ),
+                        )
+                    finally:
+                        volume_workspace.close()
                     for worker_id in range(1, pass_workers + 1):
                         bus.publish(
                             StationUpdated(
@@ -1779,7 +2082,7 @@ class Scheduler:
                             target=pass_format_text,
                             current_file=pass_current_name,
                             tested=0,
-                            total=pass_result.candidate_count,
+                            total=db_pass_count,
                             detail="hashcat 初始化中…",
                             phase="hashcat 初始化中…",
                             phase_elapsed_seconds=0.0,
@@ -1788,13 +2091,13 @@ class Scheduler:
                     hashcat_result = hashcat.crack_wordlist(
                         hash_texts,
                         mode,
-                        pass_result.iter_candidates(),
+                        iter(db_pass_candidates),
                         cancel_event=cancel_event,
-                        extra_args=("-w", str(_hashcat_workload(self.config))),
+                        extra_args=("-w", str(hashcat_workload)),
                         status_callback=_make_hashcat_status_handler(
                             bus,
                             stage_id=stage_id,
-                            candidate_total=pass_result.candidate_count,
+                            candidate_total=db_pass_count,
                             format_text=pass_format_text,
                             current_name=pass_current_name,
                         ),
@@ -1804,7 +2107,8 @@ class Scheduler:
                         cancelled=hashcat_result.cancelled,
                         timed_out=hashcat_result.timed_out,
                         status=hashcat_result.status,
-                        speed=hashcat_result.speed,
+                        # HashcatResult.speed 是 "12.3 MH/s" 文本，统一解析成 float 再写入事件/结果
+                        speed=_parse_hashcat_speed(hashcat_result.speed),
                         temp_celsius=hashcat_result.temp_celsius,
                         elapsed_seconds=hashcat_result.elapsed_seconds,
                         found=hashcat_result.found,
@@ -1826,7 +2130,7 @@ class Scheduler:
                         stage_id=stage_id,
                         layer=CandidateLayer.USER_BOOK,
                         format_group=(format_enum,),
-                        candidate_count=pass_result.candidate_count,
+                        candidate_count=db_pass_count,
                         salt_count=len(items),
                         elapsed_seconds=elapsed,
                         solved_count=0,
@@ -1849,7 +2153,7 @@ class Scheduler:
                             target=pass_format_text,
                             current_file=pass_current_name,
                             tested=0,
-                            total=pass_result.candidate_count,
+                            total=db_pass_count,
                             detail=f"阶段中止：{stopped_reason}",
                         )
                     )
@@ -1864,18 +2168,16 @@ class Scheduler:
 
                 hash_map: dict[str, list[_PendingArchive]] = {}
                 hash_map_lower: dict[str, list[_PendingArchive]] = {}
+                id_map: dict[str, _PendingArchive] = {}
                 for item in items:
                     hash_map.setdefault(item.hash_text, []).append(item)
                     hash_map_lower.setdefault(item.hash_text.lower(), []).append(item)
+                    id_map[item.archive_id] = item
                 solved_ids: set[str] = set()
                 for match in hashcat_result.matches:
-                    targets: list[_PendingArchive] | None = None
-                    if match.hash_value:
-                        targets = hash_map.get(match.hash_value)
-                        if targets is None:
-                            targets = hash_map_lower.get(match.hash_value.lower())
-                    if targets is None:
-                        targets = list(items)
+                    targets = _match_targets(
+                        match, items, id_map, hash_map, hash_map_lower
+                    )
                     for item in targets:
                         if item.archive_id in solved_ids:
                             continue
@@ -1938,7 +2240,7 @@ class Scheduler:
                     stage_id=stage_id,
                     layer=CandidateLayer.USER_BOOK,
                     format_group=(format_enum,),
-                    candidate_count=pass_result.candidate_count,
+                    candidate_count=db_pass_count,
                     salt_count=len(items),
                     elapsed_seconds=elapsed,
                     solved_count=solved_in_group,
@@ -1958,8 +2260,8 @@ class Scheduler:
                         status="done",
                         target=pass_format_text,
                         current_file=pass_current_name,
-                        tested=pass_result.candidate_count,
-                        total=pass_result.candidate_count,
+                        tested=db_pass_count,
+                        total=db_pass_count,
                         speed=hashcat_result.speed,
                         eta_seconds=None,
                         detail=f"完成 解出={solved_in_group}",
@@ -1990,31 +2292,56 @@ class Scheduler:
                         store=store,
                         hot_cap=self.config.limits.password_db_hot_cap,
                     )
+                    # 铁律：候选库 segments 只允许 pass（来自库内）与已破解（known）来源，禁止 inbox 入库
                     library_sources: list[LibrarySourceSpec] = []
-                    for entry in pass_result.files:
-                        if not entry.candidates:
-                            continue
+                    if db_pass_candidates:
                         library_sources.append(
                             LibrarySourceSpec(
-                                key="pass:" + str(entry.path),
+                                key="pass:store",
                                 kind="pass",
-                                path=entry.path,
-                                entries=entry.candidates,
-                                factory=lambda values=entry.candidates: iter(values),
+                                entries=db_pass_candidates,
+                                factory=lambda values=db_pass_candidates: iter(values),
                             )
                         )
                     inbox_parser = InboxParser(self.inbox_dir, sevenzip=sevenzip)
-                    for source in inbox_parser.discover():
-                        library_sources.append(
-                            LibrarySourceSpec(
-                                key="inbox:" + str(source.path),
-                                kind="inbox",
-                                path=source.path,
-                                factory=lambda p=source.path, sz=sevenzip: iter_source_candidates(
-                                    p, sevenzip=sz
-                                ),
+                    inbox_sources = inbox_parser.discover()
+                    inbox_versions: dict[str, str] = {}
+                    for source in inbox_sources:
+                        size_value = int(getattr(source, "size", 0) or 0)
+                        mtime_value = int(getattr(source, "mtime_ns", 0) or 0)
+                        try:
+                            stat = source.path.stat()
+                            checksum = file_checksum(source.path)
+                        except (OSError, ArchRecoverError) as exc:
+                            inbox_versions[str(source.path)] = (
+                                f"{size_value}:{mtime_value}:unavailable"
                             )
+                            runlog.log_error(
+                                "scheduler",
+                                "读取 inbox 来源元数据失败：" + str(exc),
+                                stage="deep-library",
+                            )
+                            continue
+                        inbox_versions[str(source.path)] = (
+                            f"{stat.st_size}:{stat.st_mtime_ns}:{checksum}"
                         )
+                        try:
+                            store.upsert_source(
+                                "inbox",
+                                source.path,
+                                size=stat.st_size,
+                                mtime_ns=stat.st_mtime_ns,
+                                entry_count=None,
+                                weight=1.0,
+                                checksum=checksum,
+                                ingested_at=_utc_now_iso(),
+                            )
+                        except (OSError, ArchRecoverError) as exc:
+                            runlog.log_error(
+                                "scheduler",
+                                "登记 inbox 来源元数据失败：" + str(exc),
+                                stage="deep-library",
+                            )
                     known_passwords = tuple(store.export_known_passwords())
                     if known_passwords:
                         library_sources.append(
@@ -2037,48 +2364,33 @@ class Scheduler:
                         "sources_processed": build_result.sources_processed,
                         "sources_reused": build_result.sources_reused,
                         "elapsed_seconds": round(build_result.elapsed_seconds, 3),
+                        "inbox_streamed": len(inbox_sources),
                     }
-                    for record in build_result.source_records:
-                        if record.get("kind") != "inbox" or not record.get("path"):
-                            continue
-                        path = Path(record["path"])
-                        try:
-                            stat = path.stat()
-                            store.upsert_source(
-                                "inbox",
-                                path,
-                                size=stat.st_size,
-                                mtime_ns=stat.st_mtime_ns,
-                                entry_count=int(record.get("entry_count", 0)),
-                                weight=float(record.get("weight", 1.0)),
-                                checksum=str(record.get("checksum") or ""),
-                                ingested_at=_utc_now_iso(),
-                            )
-                        except (OSError, ArchRecoverError) as exc:
-                            runlog.log_error(
-                                "scheduler",
-                                "登记 inbox 来源失败：" + str(exc),
-                                stage="deep-library",
-                            )
                     runlog.log(
                         "INFO",
                         "scheduler",
-                        "合并密码库构建/同步完成",
+                        "合并密码库构建/同步完成（仅 pass 与已破解，inbox 流式直喂不入库）",
                         stage="deep-library",
                         hot_count=build_result.hot_count,
                         cold_count=build_result.cold_count,
                         segments=len(build_result.segments),
+                        inbox_streamed=len(inbox_sources),
                         sources_processed=build_result.sources_processed,
                         sources_reused=build_result.sources_reused,
                         elapsed_seconds=round(build_result.elapsed_seconds, 3),
                     )
-                    base_words: list[bytes] = []
-                    for candidate in pass_result.iter_candidates():
-                        base_words.append(candidate)
-                        if len(base_words) >= 2000:
-                            break
+                    base_words: list[bytes] = list(db_pass_candidates[:2000])
+                    library_version = _library_sources_version(
+                        build_result.source_records
+                    )
                     deep_specs = self._build_deep_specs(
-                        library, known_passwords, base_words
+                        library,
+                        known_passwords,
+                        base_words,
+                        inbox_sources=inbox_sources,
+                        sevenzip=sevenzip,
+                        library_version=library_version,
+                        inbox_versions=inbox_versions,
                     )
                     pending_deep = self._pending_deep_archives(store)
                     calibrator = self._provided_speed_calibrator or SpeedCalibrator(
@@ -2091,6 +2403,9 @@ class Scheduler:
                         if stopped_reason is not None:
                             break
                         if cancel_event is not None and cancel_event.is_set():
+                            stopped_reason = "cancelled"
+                            break
+                        if not self._pause_wait(cancel_event, runlog, stage=spec.source_ref):
                             stopped_reason = "cancelled"
                             break
                         if not pending_deep:
@@ -2197,7 +2512,9 @@ class Scheduler:
                                 if items[0].paths
                                 else items[0].archive_id
                             )
-                            deep_workers = _tier_worker_count(self.config)
+                            deep_workers = self._current_worker_count()
+                            deep_hashcat_workload = self._current_hashcat_workload()
+                            self._log_tier_parameters(runlog, stage=stage_id)
                             if group_direct_only:
                                 deep_plan = EnginePlan(
                                     engine="direct",
@@ -2257,33 +2574,52 @@ class Scheduler:
                                 estimated_direct_seconds=round(deep_plan.direct_seconds, 4),
                                 estimated_hashcat_seconds=round(deep_plan.hashcat_seconds, 4),
                                 budget_seconds=budget_seconds,
+                                performance_mode=self._current_tier_mode().value,
+                                worker_count=deep_workers,
+                                hashcat_workload=deep_hashcat_workload,
                             )
+                            stage_skip_before = len(deep_skipped_sources)
                             if deep_plan.engine == "direct":
-                                deep_direct = DirectCracker(runlog=runlog).crack_wordlist(
-                                    [
-                                        {
-                                            "archive_id": item.archive_id,
-                                            "path": str(item.paths[0]),
-                                            "name": _basename(item.paths[0]) if item.paths else item.archive_id,
-                                            "hash_value": item.hash_text,
-                                        }
-                                        for item in items
-                                        if item.paths
-                                    ],
-                                    spec.factory(),
-                                    candidate_count=estimated,
-                                    cancel_event=cancel_event,
-                                    timeout_per_try=15.0,
-                                    timeout=remaining,
-                                    worker_count=deep_workers,
-                                    status_callback=_make_direct_status_handler(
-                                        bus,
-                                        stage_id=stage_id,
-                                        candidate_total=estimated or 0,
-                                        format_text=deep_format_text,
-                                        current_name=deep_current_name,
-                                    ),
-                                )
+                                deep_workspace = CombinedVolumeWorkspace()
+                                try:
+                                    deep_direct = DirectCracker(runlog=runlog).crack_wordlist(
+                                        [
+                                            {
+                                                "archive_id": item.archive_id,
+                                                "path": str(deep_workspace.prepare(item.paths)),
+                                                "name": _basename(item.paths[0]) if item.paths else item.archive_id,
+                                                "hash_value": item.hash_text,
+                                            }
+                                            for item in items
+                                            if item.paths
+                                        ],
+                                        self._guarded_candidate_stream(
+                                            spec,
+                                            skipped=deep_skipped_sources,
+                                            warnings=warnings,
+                                            bus=bus,
+                                            runlog=runlog,
+                                            run_id=run_id,
+                                        ),
+                                        candidate_count=estimated,
+                                        cancel_event=cancel_event,
+                                        timeout_per_try=15.0,
+                                        timeout=remaining,
+                                        worker_count=deep_workers,
+                                        worker_limit_fn=self._current_worker_count,
+                                        pause_wait=lambda: self._pause_wait(
+                                            cancel_event, runlog, stage=stage_id
+                                        ),
+                                        status_callback=_make_direct_status_handler(
+                                            bus,
+                                            stage_id=stage_id,
+                                            candidate_total=estimated or 0,
+                                            format_text=deep_format_text,
+                                            current_name=deep_current_name,
+                                        ),
+                                    )
+                                finally:
+                                    deep_workspace.close()
                                 for worker_id in range(1, deep_workers + 1):
                                     bus.publish(
                                         StationUpdated(
@@ -2331,10 +2667,17 @@ class Scheduler:
                                 hc_result = hashcat.crack_wordlist(
                                     [item.hash_text for item in items],
                                     mode,
-                                    spec.factory(),
+                                    self._guarded_candidate_stream(
+                                        spec,
+                                        skipped=deep_skipped_sources,
+                                        warnings=warnings,
+                                        bus=bus,
+                                        runlog=runlog,
+                                        run_id=run_id,
+                                    ),
                                     timeout=remaining,
                                     cancel_event=cancel_event,
-                                    extra_args=("-w", str(_hashcat_workload(self.config))),
+                                    extra_args=("-w", str(deep_hashcat_workload)),
                                     status_callback=_make_hashcat_status_handler(
                                         bus,
                                         stage_id=stage_id,
@@ -2433,6 +2776,7 @@ class Scheduler:
                             deep_hash_map_lower: dict[
                                 str, list[_PendingArchive]
                             ] = {}
+                            deep_id_map: dict[str, _PendingArchive] = {}
                             for item in items:
                                 deep_hash_map.setdefault(
                                     item.hash_text, []
@@ -2440,17 +2784,16 @@ class Scheduler:
                                 deep_hash_map_lower.setdefault(
                                     item.hash_text.lower(), []
                                 ).append(item)
+                                deep_id_map[item.archive_id] = item
                             deep_solved_ids: set[str] = set()
                             for match in hashcat_result.matches:
-                                targets: list[_PendingArchive] | None = None
-                                if match.hash_value:
-                                    targets = deep_hash_map.get(match.hash_value)
-                                    if targets is None:
-                                        targets = deep_hash_map_lower.get(
-                                            match.hash_value.lower()
-                                        )
-                                if targets is None:
-                                    targets = list(items)
+                                targets = _match_targets(
+                                    match,
+                                    items,
+                                    deep_id_map,
+                                    deep_hash_map,
+                                    deep_hash_map_lower,
+                                )
                                 for item in targets:
                                     if item.archive_id in deep_solved_ids:
                                         continue
@@ -2500,19 +2843,24 @@ class Scheduler:
                                     else:
                                         verified_failures += 1
                             elapsed = time.monotonic() - stage_clock
+                            stage_source_failed = len(deep_skipped_sources) > stage_skip_before
+                            stage_stop_reason = (
+                                "source_failed" if stage_source_failed else "completed"
+                            )
                             store.finish_stage_run(
                                 stage_run_id,
                                 solved_count=len(deep_solved_ids),
-                                stop_reason="completed",
+                                stop_reason=stage_stop_reason,
                                 finished_at=_utc_now_iso(),
                             )
-                            for item in items:
-                                store.set_stage_progress(
-                                    item.archive_id,
-                                    spec.layer,
-                                    spec.source_ref,
-                                    "completed",
-                                )
+                            if not stage_source_failed:
+                                for item in items:
+                                    store.set_stage_progress(
+                                        item.archive_id,
+                                        spec.layer,
+                                        spec.source_ref,
+                                        "completed",
+                                    )
                             if deep_solved_ids:
                                 pending_deep = [
                                     item
@@ -2527,7 +2875,7 @@ class Scheduler:
                                 salt_count=len(items),
                                 elapsed_seconds=elapsed,
                                 solved_count=len(deep_solved_ids),
-                                stop_reason="completed",
+                                stop_reason=stage_stop_reason,
                             )
                             stage_summaries.append(
                                 {
@@ -2545,14 +2893,18 @@ class Scheduler:
                                 StationUpdated(
                                     station="direct" if hashcat_result.engine == "direct" else "gpu",
                                     worker_id="1",
-                                    status="done",
+                                    status="failed" if stage_source_failed else "done",
                                     target=deep_format_text,
                                     current_file=deep_current_name,
                                     tested=estimated or len(deep_solved_ids),
                                     total=estimated or len(deep_solved_ids),
                                     speed=_parse_hashcat_speed(hashcat_result.speed),
                                     eta_seconds=0.0,
-                                    detail=f"完成 解出={len(deep_solved_ids)}",
+                                    detail=(
+                                        f"来源读取失败已跳过 解出={len(deep_solved_ids)}"
+                                        if stage_source_failed
+                                        else f"完成 解出={len(deep_solved_ids)}"
+                                    ),
                                 )
                             )
                             if estimated is not None and hashcat_result.elapsed_seconds > 0:
@@ -2570,9 +2922,9 @@ class Scheduler:
                                         stage="deep-calibrate",
                                     )
                             runlog.log(
-                                "INFO",
+                                "INFO" if not stage_source_failed else "WARNING",
                                 "scheduler",
-                                "深挖阶段完成",
+                                "深挖阶段完成" if not stage_source_failed else "深挖阶段部分失败：候选来源读取失败已跳过，未标记 completed",
                                 stage=stage_id,
                                 layer=spec.layer.value,
                                 source_ref=spec.source_ref,
@@ -2583,6 +2935,8 @@ class Scheduler:
                                 speed=hashcat_result.speed,
                                 temp_celsius=hashcat_result.temp_celsius,
                                 estimated_seconds=eta,
+                                source_failed=stage_source_failed,
+                                deep_sources_skipped=len(deep_skipped_sources),
                             )
                             groups_processed += 1
                         if stage_aborted:
@@ -2598,7 +2952,12 @@ class Scheduler:
                     stopped_reason = "deep_error"
             postprocess_data: dict[str, Any] | None = None
             if self.enable_postprocess and stopped_reason not in ("cancelled",):
+                if not self._pause_wait(cancel_event, runlog, stage="postprocess"):
+                    stopped_reason = "cancelled"
+            if self.enable_postprocess and stopped_reason not in ("cancelled",):
                 from .postprocess import Postprocessor
+
+                self._log_tier_parameters(runlog, stage="postprocess")
 
                 allowed_ids: set[str] | None = None
                 priority_ids: set[str] | None = None
@@ -2626,6 +2985,9 @@ class Scheduler:
                     priority_archive_ids=priority_ids,
                     include_unencrypted=self.include_unencrypted_postprocess,
                     reextract_archive_ids=reextract_ids or None,
+                    pause_wait=lambda: self._pause_wait(
+                        cancel_event, runlog, stage="postprocess-archive"
+                    ),
                 )
                 postprocess_data = post_summary.to_dict()
                 if not self._skip_scan:
@@ -2687,6 +3049,7 @@ class Scheduler:
                         defer_delete_decision=True,
                         skip_scan=True,
                         allowed_archive_ids={str(row["id"]) for row in new_ready},
+                        runtime_control=self.runtime_control,
                     )
                     nested_summary = nested_scheduler.run(cancel_event=cancel_event)
                     postprocess_data["nested_run"] = nested_summary.to_dict()
@@ -2768,7 +3131,7 @@ class Scheduler:
                 known_hits=known_hits,
                 pass_hits=pass_hits,
                 verified_failures=verified_failures,
-                pass_candidates=pass_result.candidate_count,
+                pass_candidates=db_pass_count,
                 pass_invalid_lines=pass_result.invalid_count,
                 pass_files_changed=pass_result.changed_files,
                 pass_files_unchanged=pass_result.unchanged_files,
@@ -2813,6 +3176,7 @@ class Scheduler:
                 done_reextracted=done_reextracted,
                 done_skipped=done_skipped,
                 done_decision=done_decision,
+                deep_sources_skipped=len(deep_skipped_sources),
             )
             runlog.log(
                 "INFO",
@@ -2839,6 +3203,7 @@ class Scheduler:
                 stopped_reason=summary.stopped_reason,
                 resume_from=summary.resume_from,
                 password_library=summary.password_library,
+                deep_sources_skipped=summary.deep_sources_skipped,
             )
             bus.publish(
                 RunFinished(
@@ -3184,14 +3549,22 @@ class Scheduler:
         library: PasswordLibrary,
         known_passwords: Sequence[bytes],
         base_words: Sequence[bytes],
+        *,
+        inbox_sources: Sequence[Any] = (),
+        sevenzip: Any | None = None,
+        library_version: str | None = None,
+        inbox_versions: Mapping[str, str] | None = None,
     ) -> list[DeepStageSpec]:
         specs: list[DeepStageSpec] = []
+        resolved_library_version = library_version or _library_sources_version(
+            getattr(library, "_index", {}).get("sources", [])
+        )
         if known_passwords:
             known_tuple = tuple(known_passwords)
             specs.append(
                 DeepStageSpec(
                     layer=CandidateLayer.KNOWN,
-                    source_ref="deep:known",
+                    source_ref=f"deep:known:{_bytes_sequence_version(known_tuple)}",
                     label="已知密码集",
                     source_name="known",
                     factory=lambda values=known_tuple: iter(values),
@@ -3212,7 +3585,7 @@ class Scheduler:
                 specs.append(
                     DeepStageSpec(
                         layer=CandidateLayer.PASSWORD_DB,
-                        source_ref=f"password_db:{layer_name}",
+                        source_ref=f"password_db:{layer_name}:{resolved_library_version}",
                         label=f"密码库 {layer_name}",
                         source_name=f"password_db:{layer_name}",
                         factory=lambda s=start, e=end, lib=library: lib.iter_ranks(s, e),
@@ -3228,21 +3601,53 @@ class Scheduler:
             specs.append(
                 DeepStageSpec(
                     layer=CandidateLayer.PASSWORD_DB,
-                    source_ref="password_db:full",
+                    source_ref=f"password_db:full:{resolved_library_version}",
                     label="密码库 全量",
                     source_name="password_db:full",
                     factory=full_factory,
                     estimated_count=(hot - previous) + library.cold_count,
                 )
             )
+        # inbox 字典仅流式逐行喂给破解引擎，绝不写入数据库或 segments；
+        # source_ref 带 大小:mtime_ns:checksum 版本，文件内容变化后自动补扫该来源
+        for src in inbox_sources:
+            src_path = Path(src.path)
+            src_name = src_path.name
+            version = ""
+            if inbox_versions is not None:
+                version = str(inbox_versions.get(str(src_path), "") or "")
+            if not version:
+                size_value = getattr(src, "size", None)
+                mtime_value = getattr(src, "mtime_ns", None)
+                try:
+                    checksum = file_checksum(src_path)
+                except (OSError, ArchRecoverError):
+                    checksum = "unavailable"
+                version = (
+                    f"{size_value if size_value is not None else 'na'}:"
+                    f"{mtime_value if mtime_value is not None else 'na'}:{checksum}"
+                )
+            specs.append(
+                DeepStageSpec(
+                    layer=CandidateLayer.PASSWORD_DB,
+                    source_ref=f"inbox:{src_name}:{version}",
+                    label=f"inbox 字典 {src_name}（流式）",
+                    source_name=f"inbox:{src_name}",
+                    factory=lambda p=src_path, sz=sevenzip: iter_source_candidates(
+                        p, sevenzip=sz
+                    ),
+                    estimated_count=None,
+                )
+            )
         words = list(base_words)
         if not words and hot > 0:
             words = list(library.iter_ranks(1, min(hot, 2000)))
+        words_version = _bytes_sequence_version(words)
         if words:
             specs.append(
                 DeepStageSpec(
                     layer=CandidateLayer.RULES,
-                    source_ref="rules",
+                    source_ref=f"rules:{words_version}",
                     label="规则变形",
                     source_name="rules",
                     factory=lambda base=tuple(words): rule_candidates(base),
@@ -3250,10 +3655,14 @@ class Scheduler:
                 )
             )
         if self.clues:
+            clue_values = tuple(
+                item if isinstance(item, bytes) else str(item).encode("utf-8")
+                for item in self.clues
+            )
             specs.append(
                 DeepStageSpec(
                     layer=CandidateLayer.CLUES,
-                    source_ref="clues",
+                    source_ref=f"clues:{_bytes_sequence_version(clue_values)}",
                     label="线索生成",
                     source_name="clues",
                     factory=lambda: clue_candidates(self.clues),
@@ -3285,7 +3694,7 @@ class Scheduler:
             specs.append(
                 DeepStageSpec(
                     layer=CandidateLayer.MASK,
-                    source_ref="prince",
+                    source_ref=f"prince:{_bytes_sequence_version(words[:500])}",
                     label="PRINCE 短语组合",
                     source_name="prince",
                     factory=lambda base=tuple(words[:500]): prince_candidates(

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import threading
 import time
 import uuid
@@ -23,8 +24,8 @@ from .domain import (
     ArchiveStatus,
     QuarantineReason,
 )
-from .errors import ProbeError
-from .events import ScanProgress
+from .errors import ArchRecoverError, ProbeError
+from .events import ArchiveDiscovered, ArchiveQuarantined, ScanProgress
 from .fingerprint import (
     compute_file_fingerprint,
     compute_group_fingerprint,
@@ -242,12 +243,13 @@ def parse_volume_name(path: Path | str) -> VolumeNameInfo | None:
     match = _PATTERN_OLD_ZIP.match(name)
     if match:
         base = match.group("base")
+        # 旧式分卷 ZIP：.z01 是首卷（1-based），.zip 是末卷（index 最大）
         index = int(match.group("num"))
         return VolumeNameInfo(
             group_key=f"{base.lower()}.zip",
             index=index,
             kind="zip_old",
-            expected_start=0,
+            expected_start=1,
             format_hint=ArchiveFormat.ZIP,
         )
     match = _PATTERN_GENERIC_001.match(name)
@@ -293,12 +295,47 @@ def group_volume_files(
             key = lower
             entries = buckets.get(key)
             if entries and entries[0][2].kind == "zip_old":
-                buckets[key].append((0, path, VolumeNameInfo(key, 0, "zip_main", 0, ArchiveFormat.ZIP)))
+                # 旧式 .zip 主文件是末卷：排序必须 .z01 < .z02 < ... < .zip
+                main_index = max(item[0] for item in entries) + 1
+                buckets[key].append(
+                    (main_index, path, VolumeNameInfo(key, main_index, "zip_main", 1, ArchiveFormat.ZIP))
+                )
                 consumed.add(path)
 
     groups: list[VolumeGroup] = []
     for key in sorted(buckets):
         entries = sorted(buckets[key], key=lambda item: (item[0], str(item[1]).lower()))
+        group_kind = entries[0][2].kind
+        if group_kind == "zip_old":
+            old_entries = [item for item in entries if item[2].kind == "zip_old"]
+            main_entries = [item for item in entries if item[2].kind == "zip_main"]
+            if main_entries:
+                total_missing_est = _old_zip_missing_tail_count(
+                    [item[1] for item in old_entries], main_entries[0][1]
+                )
+                old_indices = {item[0] for item in old_entries}
+                known_prefix_missing = max(0, max(old_indices) - len(old_indices))
+                missing_tail = max(0, total_missing_est - known_prefix_missing)
+                if missing_tail > 0:
+                    old_main = main_entries[0]
+                    new_index = old_main[0] + missing_tail
+                    entries = [
+                        item for item in entries if item[2].kind != "zip_main"
+                    ]
+                    entries.append(
+                        (
+                            new_index,
+                            old_main[1],
+                            VolumeNameInfo(
+                                old_main[2].group_key,
+                                new_index,
+                                "zip_main",
+                                1,
+                                ArchiveFormat.ZIP,
+                            ),
+                        )
+                    )
+                    entries.sort(key=lambda item: (item[0], str(item[1]).lower()))
         indices = [item[0] for item in entries]
         seen: set[int] = set()
         duplicates: set[int] = set()
@@ -307,18 +344,29 @@ def group_volume_files(
                 duplicates.add(index)
             seen.add(index)
         expected_start = entries[0][2].expected_start
+        group_kind = entries[0][2].kind
         if indices:
             max_index = max(indices)
-            missing = tuple(
-                index
-                for index in range(expected_start, max_index + 1)
-                if index not in seen
-            )
+            if group_kind == "zip_old" and not any(
+                item[2].kind == "zip_main" for item in entries
+            ):
+                # 旧式分卷 ZIP 缺少末卷 .zip：在末卷位置记一个缺卷号（index 最大）
+                missing = tuple(
+                    index
+                    for index in range(expected_start, max_index + 2)
+                    if index not in seen
+                )
+            else:
+                missing = tuple(
+                    index
+                    for index in range(expected_start, max_index + 1)
+                    if index not in seen
+                )
         else:
             missing = ()
         group = VolumeGroup(
             key=key,
-            kind=entries[0][2].kind,
+            kind=group_kind,
             expected_start=expected_start,
             paths=tuple(item[1] for item in entries),
             indices=tuple(indices),
@@ -336,6 +384,65 @@ def group_volume_files(
         grouped_paths.update(group.paths)
     singles = [path for path in normalized if path not in grouped_paths]
     return groups, singles
+
+
+def _zip_old_volume_label(group: VolumeGroup, index: int) -> str:
+    base = group.key[:-4] if group.key.lower().endswith(".zip") else group.key
+    main_index: int | None = None
+    for path, entry_index in zip(group.paths, group.indices):
+        if not _PATTERN_OLD_ZIP.match(path.name):
+            main_index = entry_index
+    if main_index is not None and index == main_index:
+        return f"{base}.zip"
+    if main_index is None and index == max(group.indices) + 1:
+        return f"{base}.zip"
+    return f"{base}.z{index:02d}"
+
+
+def _missing_volume_labels(group: VolumeGroup) -> tuple[str, ...]:
+    if group.kind == "zip_old":
+        return tuple(_zip_old_volume_label(group, index) for index in group.missing_indices)
+    return tuple(str(index) for index in group.missing_indices)
+
+
+def _old_zip_missing_tail_count(old_volumes: Sequence[Path], main_volume: Path) -> int:
+    """根据旧式 ZIP 末卷 EOCD 的中央目录偏移与实际总分卷大小差，估算缺失的卷总数。
+
+    只在 EOCD 可用且差额为正时返回估算值；结构不符/zip64 返回 0（不误报）。
+    """
+    sizes: list[int] = []
+    try:
+        for path in old_volumes:
+            sizes.append(int(path.stat().st_size))
+        main_size = int(main_volume.stat().st_size)
+    except OSError:
+        return 0
+    if not sizes:
+        return 0
+    actual_total = sum(sizes) + main_size
+    try:
+        with main_volume.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            read_len = min(size, 65557)
+            handle.seek(size - read_len)
+            tail = handle.read(read_len)
+    except OSError:
+        return 0
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or len(tail) - pos < 22:
+        return 0
+    cd_size, cd_offset, comment_len = struct.unpack("<IIH", tail[pos + 12 : pos + 22])
+    if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+        return 0
+    expected_total = cd_offset + cd_size + 22 + comment_len
+    deficit = expected_total - actual_total
+    if deficit <= 0:
+        return 0
+    full_chunk = max(sizes)
+    if full_chunk <= 0:
+        return 1
+    return max(1, int(round(deficit / full_chunk)))
 
 
 def _is_link_or_junction(path: Path, entry: os.DirEntry[str] | None = None) -> bool:
@@ -520,7 +627,7 @@ def _build_finding_for_paths(
         relative = str(first)
     detail = ""
     if volume_group is not None and volume_group.missing_indices:
-        detail = "缺卷：" + ", ".join(str(index) for index in volume_group.missing_indices)
+        detail = "缺卷：" + ", ".join(_missing_volume_labels(volume_group))
     elif volume_group is not None and volume_group.duplicate_indices:
         detail = "重号卷：" + ", ".join(str(index) for index in volume_group.duplicate_indices)
     if probe_info.quarantine_reason is not None:
@@ -742,6 +849,146 @@ def _collect_files_parallel(
         permission_errors,
         worker_count,
         bool(cancelled["value"] or cancel_requested()),
+    )
+
+
+def _reconcile_rescanned_archive(
+    store: Any,
+    archive_id: str,
+    info: ArchiveInfo,
+    finding: ScanFinding,
+    runlog: Any | None,
+    run_id: str | None,
+) -> str | None:
+    """同路径同指纹重扫后的状态自洽：隔离/失败归档重新探针，可恢复时合法迁移。
+
+    探针字段（含 quarantine_reason）已在 register_or_merge_archive 中刷新；
+    这里只负责状态迁移：QUARANTINED/FAILED --(环境变化可恢复)--> READY；
+    FAILED --(探针判定隔离)--> QUARANTINED；READY/CRACKING --(环境退化)--> QUARANTINED。
+    """
+    row = store.get_archive(archive_id)
+    if row is None:
+        return None
+    status = str(row["status"])
+    reason = info.quarantine_reason
+    try:
+        if status in (
+            ArchiveStatus.QUARANTINED.value,
+            ArchiveStatus.FAILED.value,
+        ):
+            if reason is None:
+                store.transition_archive(
+                    archive_id,
+                    ArchiveStatus.READY,
+                    reason="rescan: quarantine resolved",
+                    run_id=run_id,
+                )
+                if runlog is not None:
+                    runlog.log(
+                        "INFO",
+                        "scanner",
+                        f"重扫解封：{finding.primary_path.name} 环境变化后可恢复，重新进入待破解队列",
+                        archive_id=archive_id,
+                        stage="scan",
+                        name=finding.primary_path.name,
+                        path=str(finding.primary_path),
+                        previous_status=status,
+                    )
+                return ArchiveStatus.READY.value
+            if status == ArchiveStatus.FAILED.value:
+                store.transition_archive(
+                    archive_id,
+                    ArchiveStatus.QUARANTINED,
+                    reason=f"rescan quarantine: {reason.value}",
+                    run_id=run_id,
+                )
+                return ArchiveStatus.QUARANTINED.value
+            return status
+        if status in (
+            ArchiveStatus.READY.value,
+            ArchiveStatus.CRACKING.value,
+        ) and reason is not None:
+            store.transition_archive(
+                archive_id,
+                ArchiveStatus.QUARANTINED,
+                reason=f"scan quarantine: {reason.value}",
+                run_id=run_id,
+            )
+            if runlog is not None:
+                reason_label = _QUARANTINE_LABELS.get(reason.value, reason.value)
+                runlog.log(
+                    "WARNING",
+                    "scanner",
+                    f"重扫隔离：{finding.primary_path.name}（{reason_label}）",
+                    archive_id=archive_id,
+                    stage="scan",
+                    quarantine_reason=reason.value,
+                )
+            return ArchiveStatus.QUARANTINED.value
+    except ArchRecoverError as exc:
+        if runlog is not None:
+            runlog.log(
+                "WARNING",
+                "scanner",
+                "重扫状态迁移失败：" + exc.message,
+                archive_id=archive_id,
+                stage="scan",
+            )
+    return status
+
+
+def _publish_archive_events(
+    event_bus: Any | None,
+    info: ArchiveInfo,
+    finding: ScanFinding,
+    *,
+    include_quarantined: bool = False,
+) -> None:
+    """登记后发布归档发现/隔离事件：看板未解/隔离计数与动态行由此驱动。"""
+    if event_bus is None:
+        return
+    paths = tuple(info.paths)
+    event_bus.publish(
+        ArchiveDiscovered(
+            archive_id=info.archive_id,
+            paths=paths,
+            format=info.format,
+            encryption=info.encryption,
+            total_size=info.total_size,
+            fingerprint=info.fingerprint,
+        )
+    )
+    if include_quarantined and info.quarantine_reason is not None:
+        reason_label = _QUARANTINE_LABELS.get(
+            info.quarantine_reason.value, info.quarantine_reason.value
+        )
+        event_bus.publish(
+            ArchiveQuarantined(
+                archive_id=info.archive_id,
+                paths=paths,
+                reason=info.quarantine_reason,
+                detail=finding.detail or reason_label,
+            )
+        )
+
+
+def _publish_quarantine_event(
+    event_bus: Any | None,
+    info: ArchiveInfo,
+    finding: ScanFinding,
+) -> None:
+    if event_bus is None or info.quarantine_reason is None:
+        return
+    reason_label = _QUARANTINE_LABELS.get(
+        info.quarantine_reason.value, info.quarantine_reason.value
+    )
+    event_bus.publish(
+        ArchiveQuarantined(
+            archive_id=info.archive_id,
+            paths=tuple(info.paths),
+            reason=info.quarantine_reason,
+            detail=finding.detail or reason_label,
+        )
     )
 
 
@@ -995,6 +1242,7 @@ def scan_directory(
 
     merged_duplicates = 0
     canonical_ids: list[str] = []
+    event_queue: list[tuple[ArchiveInfo, ScanFinding]] = []
     if store is not None:
         for finding in result.findings:
             info = finding.info
@@ -1003,8 +1251,19 @@ def scan_directory(
             )
             if original_id is not None:
                 if duplicate_id == original_id:
-                    # 同一路径同一指纹重复扫描：幂等复用原归档，不新增登记行也不计入重复合并
+                    # 同一路径同一指纹重复扫描：幂等复用原归档，不新增登记行也不计入重复合并；
+                    # 重新探针后可恢复的隔离/失败归档给出合法状态迁移。
                     canonical_ids.append(original_id)
+                    _reconcile_rescanned_archive(
+                        store, original_id, info, finding, runlog, run_id
+                    )
+                    current = store.get_archive(original_id)
+                    if current is not None and str(current["status"]) in (
+                        ArchiveStatus.READY.value,
+                        ArchiveStatus.CRACKING.value,
+                        ArchiveStatus.QUARANTINED.value,
+                    ):
+                        event_queue.append((info, finding))
                 else:
                     merged_duplicates += 1
                 continue
@@ -1038,6 +1297,7 @@ def scan_directory(
                     reason="scan complete",
                     run_id=run_id,
                 )
+            event_queue.append((info, finding))
             if runlog is not None:
                 runlog.log(
                     "INFO",
@@ -1062,6 +1322,12 @@ def scan_directory(
                 stage="scan",
                 duplicate_count=merged_duplicates,
             )
+        # 先发布全部发现，再发布隔离：动态行最终停留在隔离原因上（含隔离包样本运行时可见）
+        for info, finding in event_queue:
+            _publish_archive_events(event_bus, info, finding)
+        for info, finding in event_queue:
+            if info.quarantine_reason is not None:
+                _publish_quarantine_event(event_bus, info, finding)
 
     if runlog is not None:
         summary = result.summary()

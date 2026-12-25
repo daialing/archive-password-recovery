@@ -102,12 +102,14 @@ _ALLOWED_TRANSITIONS: dict[ArchiveStatus, frozenset[ArchiveStatus]] = {
         {
             ArchiveStatus.SOLVED,
             ArchiveStatus.FAILED,
+            ArchiveStatus.QUARANTINED,
             ArchiveStatus.SUSPENDED_SPACE,
             ArchiveStatus.ABANDONED,
         }
     ),
     ArchiveStatus.SOLVED: frozenset(
         {
+            ArchiveStatus.READY,
             ArchiveStatus.EXTRACTING,
             ArchiveStatus.FAILED,
             ArchiveStatus.SUSPENDED_SPACE,
@@ -116,6 +118,7 @@ _ALLOWED_TRANSITIONS: dict[ArchiveStatus, frozenset[ArchiveStatus]] = {
     ),
     ArchiveStatus.EXTRACTING: frozenset(
         {
+            ArchiveStatus.READY,
             ArchiveStatus.DONE,
             ArchiveStatus.FAILED,
             ArchiveStatus.SUSPENDED_SPACE,
@@ -130,9 +133,15 @@ _ALLOWED_TRANSITIONS: dict[ArchiveStatus, frozenset[ArchiveStatus]] = {
             ArchiveStatus.ABANDONED,
         }
     ),
-    ArchiveStatus.QUARANTINED: frozenset(),
+    # 重扫重新探针后，隔离/失败归档可因环境变化（如安装 7-Zip ZS）合法恢复
+    ArchiveStatus.QUARANTINED: frozenset({ArchiveStatus.READY}),
     ArchiveStatus.DONE: frozenset(),
-    ArchiveStatus.FAILED: frozenset(),
+    ArchiveStatus.FAILED: frozenset(
+        {
+            ArchiveStatus.READY,
+            ArchiveStatus.QUARANTINED,
+        }
+    ),
     ArchiveStatus.DUPLICATE: frozenset(),
     ArchiveStatus.ABANDONED: frozenset(),
 }

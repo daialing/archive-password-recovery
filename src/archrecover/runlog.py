@@ -36,6 +36,7 @@ from .events import (
 
 _RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}(?:-\d+)?$")
 _SENSITIVE_KEY_PARTS = ("password", "secret")
+_NON_SENSITIVE_KEY_SUFFIXES = ("_length", "_len", "_count", "_size", "_chars")
 _PASSWORD_SUMMARY_RE = re.compile(
     r"^(?:.{1,2})?\*\*\* \(len=\d+\)$|^<(?:empty|none)>$"
 )
@@ -102,13 +103,22 @@ def redact_text(text: str, secrets: Iterable[bytes | bytearray | memoryview | st
     return result
 
 
+def _is_sensitive_key(key_text: str) -> bool:
+    lowered = key_text.lower()
+    if not any(part in lowered for part in _SENSITIVE_KEY_PARTS):
+        return False
+    # 长度/计数类键不脱敏（如 password_length），密码本体仍脱敏
+    if lowered.endswith(_NON_SENSITIVE_KEY_SUFFIXES):
+        return False
+    return True
+
+
 def _sanitize_extra(value: Any) -> Any:
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for key, item in value.items():
             key_text = str(key)
-            lowered = key_text.lower()
-            if any(part in lowered for part in _SENSITIVE_KEY_PARTS):
+            if _is_sensitive_key(key_text):
                 if isinstance(item, str) and _PASSWORD_SUMMARY_RE.match(item):
                     result[key_text] = item
                 elif isinstance(item, (bytes, bytearray, memoryview, str)) or item is None:
@@ -295,8 +305,8 @@ class RunLog:
             "stage": stage,
             "message": message,
         }
-        for key, value in extra.items():
-            record[key] = _sanitize_extra(value)
+        for key, value in _sanitize_extra(extra).items():
+            record[key] = value
         return record
 
     def log(

@@ -31,13 +31,20 @@ from .config import (
 from .diagnostics import build_diagnose_zip
 from .errors import ArchRecoverError
 from .events import EventBus, WarningRaised
-from .hardware import AutoDowngradeController, HardwareSampler
+from .hardware import (
+    AutoDowngradeController,
+    HardwareSampler,
+    MODE_LABELS,
+    RuntimeControl,
+    tier_parameters_for,
+)
 from .runlog import RunLog
 from .scheduler import Scheduler
 from .selfcheck import run_self_check
 from .store import StateStore, default_db_path
 from .terminal import (
     DiffRenderer,
+    KeyboardController,
     TerminalDashboard,
     TerminalState,
     _terminal_height,
@@ -220,6 +227,14 @@ def _ansi_capable() -> bool:
         return False
 
 
+def _drain_dashboard_events(dashboard: Any) -> int:
+    """安全消费终端事件队列：单条异常事件不得拖死渲染/收尾流程。"""
+    try:
+        return int(dashboard.drain_events() or 0)
+    except Exception:
+        return 0
+
+
 class _HardwareSamplingThread(threading.Thread):
     """独立硬件指标采样线程；渲染线程只读缓存快照。"""
 
@@ -231,6 +246,9 @@ class _HardwareSamplingThread(threading.Thread):
         stop_event: threading.Event,
         *,
         interval: float = 1.0,
+        runtime_control: RuntimeControl | None = None,
+        sampler_factory: Callable[[], Any] | None = None,
+        controller_factory: Callable[[str], AutoDowngradeController] | None = None,
     ) -> None:
         super().__init__(name="archrecover-hw", daemon=True)
         self.dashboard = dashboard
@@ -238,15 +256,30 @@ class _HardwareSamplingThread(threading.Thread):
         self.tier = tier
         self.stop_event = stop_event
         self.interval = float(interval)
+        self.runtime_control = runtime_control
+        self.sampler_factory = sampler_factory
+        self.controller_factory = controller_factory
+
+    @staticmethod
+    def _mode_label(mode: Any) -> str:
+        return MODE_LABELS.get(mode, str(getattr(mode, "value", mode)))
 
     def run(self) -> None:
-        sampler = HardwareSampler()
-        controller = AutoDowngradeController(self.tier)
+        sampler = self.sampler_factory() if self.sampler_factory is not None else HardwareSampler()
+        controller = (
+            self.controller_factory(self.tier)
+            if self.controller_factory is not None
+            else AutoDowngradeController(self.tier)
+        )
         try:
             while not self.stop_event.is_set():
                 try:
                     sample = sampler.sample()
                     self.dashboard.update_hardware_sample(sample)
+                    control = self.runtime_control
+                    if control is not None:
+                        # 用户手动切档后同步控制器当前档位（不触发报警）
+                        controller.sync_mode(control.effective_mode())
                     gpu_temp = (
                         sample.gpu.temperature_celsius
                         if sample.gpu.available and sample.gpu.temperature_celsius is not None
@@ -261,14 +294,34 @@ class _HardwareSamplingThread(threading.Thread):
                         memory_available_bytes=mem_available,
                         memory_total_bytes=mem_total,
                     )
-                    if decision.action == "downgrade":
-                        message = "；".join(decision.reasons)
-                        self.dashboard.state.downgrade_notice = "已自动降档：" + message
+                    if decision.action in ("downgrade", "upgrade"):
+                        reason = "；".join(decision.reasons) or "状态变化"
+                        old_params = tier_parameters_for(decision.from_mode)
+                        new_params = tier_parameters_for(decision.to_mode)
+                        label = "已自动降档" if decision.action == "downgrade" else "自动回升"
+                        message = (
+                            f"{label}：{self._mode_label(decision.from_mode)}→"
+                            f"{self._mode_label(decision.to_mode)}（{reason}）；"
+                            f"worker 数 {old_params['worker_count']}→{new_params['worker_count']}，"
+                            f"hashcat -w {old_params['hashcat_workload']}→{new_params['hashcat_workload']}，"
+                            "后续阶段生效"
+                        )
+                        if control is not None:
+                            control.apply_auto_mode(decision.to_mode, message)
+                        if decision.action == "downgrade":
+                            self.dashboard.state.downgrade_notice = message
+                        else:
+                            # 恢复后清除降档提示
+                            self.dashboard.state.downgrade_notice = ""
                         self.event_bus.publish(
                             WarningRaised(
-                                code="AUTO_DOWNGRADE",
+                                code=(
+                                    "AUTO_DOWNGRADE"
+                                    if decision.action == "downgrade"
+                                    else "AUTO_UPGRADE"
+                                ),
                                 message=message,
-                                auto_downgraded=True,
+                                auto_downgraded=decision.action == "downgrade",
                             )
                         )
                 except Exception:
@@ -298,6 +351,10 @@ def run_pipeline_live(
     project_root: Path | str | None = None,
     pass_dir: Path | str | None = None,
     allow_delete_prompt: bool | None = None,
+    hardware_interval: float = 1.0,
+    hardware_sampler_factory: Callable[[], Any] | None = None,
+    downgrade_controller_factory: Callable[[str], AutoDowngradeController] | None = None,
+    key_poll_fn: Callable[[], str | None] | None = None,
 ) -> Any:
     """运行一轮流水线并实时刷新看板；结束总结只打印一次。"""
     project_root = Path(project_root) if project_root is not None else _project_root()
@@ -343,6 +400,48 @@ def run_pipeline_live(
     bus = EventBus()
     bus.subscribe(dashboard.handle_event)
     cancel = cancel_event or threading.Event()
+    runtime_control = RuntimeControl(config.run.performance_tier, cancel_event=cancel)
+
+    def _on_pause(paused: bool) -> None:
+        runtime_control.set_paused(bool(paused))
+        dashboard.state.paused = bool(paused)
+        dashboard.state.add_log(
+            "INFO",
+            "已暂停：安全点挂起（按 p 继续，按 q 退出）" if paused else "已继续运行",
+        )
+
+    def _on_mode_change(mode: Any) -> None:
+        old_mode, new_mode = runtime_control.set_selected_mode(mode)
+        dashboard.state.performance_mode = new_mode
+        dashboard.state.downgrade_notice = ""
+        old_label = MODE_LABELS.get(old_mode, getattr(old_mode, "value", str(old_mode)))
+        new_label = MODE_LABELS.get(new_mode, getattr(new_mode, "value", str(new_mode)))
+        dashboard.state.add_log(
+            "INFO",
+            f"性能档位切换：{old_label}→{new_label}（后续阶段按新档位参数生效）",
+        )
+
+    def _on_quit() -> None:
+        dashboard.state.add_log("WARN", "收到 q：安全退出（落盘断点并终止子进程树）")
+
+    controller = KeyboardController(
+        on_pause=_on_pause,
+        on_mode_change=_on_mode_change,
+        on_quit=_on_quit,
+        cancel_event=cancel,
+        allow_tier_switch=True,
+    )
+
+    def _pump_control_keys() -> None:
+        if key_poll_fn is not None:
+            for _ in range(32):
+                raw = key_poll_fn()
+                if raw is None:
+                    break
+                controller.handle_key(raw)
+            return
+        controller.poll_windows_key()
+
     holder: dict[str, Any] = {}
     clues_bytes = [
         item if isinstance(item, bytes) else str(item).encode("utf-8")
@@ -618,6 +717,7 @@ def run_pipeline_live(
                             event_bus=bus,
                             delete_ask_handler=delete_handler,
                             temporary_fields=tuple(temporary_fields),
+                            runtime_control=runtime_control,
                         )
                     else:
                         scheduler = Scheduler(
@@ -638,6 +738,7 @@ def run_pipeline_live(
                             pending_extract_handler=pending_extract_handler,
                             reextract_handler=reextract_handler,
                             temporary_fields=tuple(temporary_fields),
+                            runtime_control=runtime_control,
                         )
                     summary = scheduler.run(cancel_event=cancel)
                     holder["summary"] = summary
@@ -665,7 +766,7 @@ def run_pipeline_live(
                 render_stop.wait(0.05)
                 continue
             try:
-                dashboard.drain_events()
+                _drain_dashboard_events(dashboard)
                 if use_ansi and diff_renderer is not None:
                     frame_text = dashboard.render(ansi=True)
                     diff_seq = diff_renderer.render_diff(frame_text)
@@ -689,6 +790,10 @@ def run_pipeline_live(
         bus,
         config.run.performance_tier,
         hw_stop,
+        interval=hardware_interval,
+        runtime_control=runtime_control,
+        sampler_factory=hardware_sampler_factory,
+        controller_factory=downgrade_controller_factory,
     )
     worker_thread = threading.Thread(
         target=worker, name="archrecover-worker", daemon=True
@@ -703,6 +808,7 @@ def run_pipeline_live(
     worker_thread.start()
     try:
         while worker_thread.is_alive():
+            _pump_control_keys()
             if on_frame is not None:
                 on_frame()
             worker_thread.join(timeout=0.1)
@@ -712,7 +818,8 @@ def run_pipeline_live(
         safe_print("")
         safe_print("正在停止本轮（保存断点并终止子进程）…")
         while worker_thread.is_alive():
-            dashboard.drain_events()
+            _pump_control_keys()
+            _drain_dashboard_events(dashboard)
             try:
                 worker_thread.join(timeout=0.2)
             except KeyboardInterrupt:
@@ -726,7 +833,7 @@ def run_pipeline_live(
         if diff_renderer is not None:
             safe_print(diff_renderer.exit())
 
-    dashboard.drain_events()
+    _drain_dashboard_events(dashboard)
     rows = holder.get("rows")
     if rows is not None:
         state.refresh_solved_from_store(rows)
@@ -735,7 +842,7 @@ def run_pipeline_live(
             current=holder.get("current_stars"),
             cumulative=holder.get("cumulative_stars"),
         )
-    dashboard.drain_events()
+    _drain_dashboard_events(dashboard)
     error = holder.get("error")
     if error is not None:
         if isinstance(error, KeyboardInterrupt):

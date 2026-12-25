@@ -52,7 +52,7 @@ class TestStateStoreSchema(unittest.TestCase):
                     mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
                     self.assertEqual(mode.lower(), "wal")
                     version = conn.execute("PRAGMA user_version").fetchone()[0]
-                    self.assertEqual(version, 1)
+                    self.assertEqual(version, 2)
                     tables = {
                         row[0]
                         for row in conn.execute(

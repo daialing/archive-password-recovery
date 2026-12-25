@@ -13,11 +13,12 @@ import shutil
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from .errors import CandidateSourceError
+from .errors import ArchRecoverError, CandidateSourceError
 from .fingerprint import compute_file_fingerprint
 
 UTF8_BOM = b"\xef\xbb\xbf"
@@ -111,7 +112,7 @@ def _iter_gzip(path: Path) -> Iterator[bytes]:
     try:
         with gzip.open(path, "rb") as handle:
             yield from _iter_stream_lines(handle)
-    except (OSError, EOFError, lzma.LZMAError) as exc:
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as exc:
         raise CandidateSourceError(
             f"gzip 字典解析失败：{path}（{exc}）",
             code="INBOX_GZIP_FAILED",
@@ -123,7 +124,7 @@ def _iter_xz(path: Path) -> Iterator[bytes]:
     try:
         with lzma.open(path, "rb") as handle:
             yield from _iter_stream_lines(handle)
-    except (OSError, EOFError, lzma.LZMAError) as exc:
+    except (OSError, EOFError, lzma.LZMAError, zlib.error) as exc:
         raise CandidateSourceError(
             f"xz 字典解析失败：{path}（{exc}）",
             code="INBOX_XZ_FAILED",
@@ -158,7 +159,7 @@ def _iter_zip(path: Path) -> Iterator[bytes]:
                     continue
                 with archive.open(info, "r") as handle:
                     yield from _iter_stream_lines(handle)
-    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError) as exc:
+    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
         raise CandidateSourceError(
             f"zip 字典解析失败：{path}（{exc}）",
             code="INBOX_ZIP_FAILED",
@@ -179,7 +180,7 @@ def _iter_tar(path: Path) -> Iterator[bytes]:
                     yield from _iter_stream_lines(handle)
                 finally:
                     handle.close()
-    except (OSError, tarfile.TarError, EOFError, lzma.LZMAError) as exc:
+    except (OSError, tarfile.TarError, EOFError, lzma.LZMAError, zlib.error) as exc:
         raise CandidateSourceError(
             f"tar 字典解析失败：{path}（{exc}）",
             code="INBOX_TAR_FAILED",
@@ -193,13 +194,22 @@ def _iter_7z(path: Path, sevenzip: Any | None) -> Iterator[bytes]:
             "7z 字典解析需要 SevenZipAdapter",
             code="INBOX_7Z_ADAPTER_REQUIRED",
         )
-    with tempfile.TemporaryDirectory(prefix="archrecover-inbox7z-") as temp_text:
-        temp_dir = Path(temp_text)
-        sevenzip.extract(path, temp_dir)
-        for child in sorted(temp_dir.rglob("*"), key=lambda item: str(item).lower()):
-            if child.is_symlink() or not child.is_file():
-                continue
-            yield from iter_source_candidates(child, sevenzip=sevenzip)
+    try:
+        with tempfile.TemporaryDirectory(prefix="archrecover-inbox7z-") as temp_text:
+            temp_dir = Path(temp_text)
+            sevenzip.extract(path, temp_dir)
+            for child in sorted(temp_dir.rglob("*"), key=lambda item: str(item).lower()):
+                if child.is_symlink() or not child.is_file():
+                    continue
+                yield from iter_source_candidates(child, sevenzip=sevenzip)
+    except CandidateSourceError:
+        raise
+    except ArchRecoverError as exc:
+        raise CandidateSourceError(
+            f"7z 字典解析失败：{path}（{exc.message}）",
+            code="INBOX_7Z_FAILED",
+            details={"path": str(path), "error_code": exc.code},
+        ) from exc
 
 
 def iter_source_candidates(

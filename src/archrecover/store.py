@@ -32,8 +32,19 @@ from .domain import (
 )
 from .errors import ArchRecoverError, InvalidTransitionError, StoreError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 STAGE_STATUSES = frozenset({"pending", "running", "completed", "failed", "skipped"})
+# 重扫时允许刷新探针字段的状态（终态 SOLVED/DONE/DUPLICATE/ABANDONED 不覆盖已定结果）
+_REFRESHABLE_PROBE_STATUSES = frozenset(
+    {
+        ArchiveStatus.DISCOVERED.value,
+        ArchiveStatus.READY.value,
+        ArchiveStatus.CRACKING.value,
+        ArchiveStatus.QUARANTINED.value,
+        ArchiveStatus.FAILED.value,
+        ArchiveStatus.SUSPENDED_SPACE.value,
+    }
+)
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -85,12 +96,14 @@ CREATE TABLE IF NOT EXISTS hashes (
     id TEXT PRIMARY KEY,
     archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
     hashcat_mode INTEGER NOT NULL,
-    normalized_hash BLOB NOT NULL UNIQUE,
+    normalized_hash BLOB NOT NULL,
     extractor TEXT NOT NULL,
     raw_output_ref TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    UNIQUE(archive_id, normalized_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_hashes_archive ON hashes(archive_id);
+CREATE INDEX IF NOT EXISTS idx_hashes_normalized ON hashes(normalized_hash);
 
 CREATE TABLE IF NOT EXISTS solutions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -237,41 +250,67 @@ class StateStore:
         *,
         batch_size: int = 128,
         busy_timeout_ms: int = 30_000,
+        readonly: bool = False,
     ) -> None:
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._readonly = bool(readonly)
         self.batch_size = max(1, int(batch_size))
         self.busy_timeout_ms = int(busy_timeout_ms)
         self._queue: queue.Queue[Any] = queue.Queue()
         self._closed = threading.Event()
         self._writer_ready = threading.Event()
         self._writer_startup_error: BaseException | None = None
-        self._init_schema()
-        self._writer_thread = threading.Thread(
-            target=self._writer_loop,
-            name="archrecover-store-writer",
-            daemon=True,
-        )
-        self._writer_thread.start()
-        self._writer_ready.wait(timeout=10.0)
-        if self._writer_startup_error is not None:
-            self._closed.set()
+        self._writer_thread: threading.Thread | None = None
+        if self._readonly and not self.db_path.is_file():
             raise StoreError(
-                "状态库写线程启动失败",
-                code="STORE_WRITER_START_FAILED",
-                details={"error": str(self._writer_startup_error)},
-            ) from self._writer_startup_error
+                "只读状态库不存在（不会创建新文件）",
+                code="STORE_NOT_FOUND",
+                details={"path": str(self.db_path)},
+            )
+        if not self._readonly:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop,
+                name="archrecover-store-writer",
+                daemon=True,
+            )
+            self._writer_thread.start()
+            self._writer_ready.wait(timeout=10.0)
+            if self._writer_startup_error is not None:
+                self._closed.set()
+                raise StoreError(
+                    "状态库写线程启动失败",
+                    code="STORE_WRITER_START_FAILED",
+                    details={"error": str(self._writer_startup_error)},
+                ) from self._writer_startup_error
 
     # ------------------------------------------------------------------
     # 连接与初始化
     # ------------------------------------------------------------------
 
     def _sqlite_connect(self, *, read_only: bool = False) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=self.busy_timeout_ms / 1000.0,
-            isolation_level=None,
-        )
+        if read_only:
+            # 只读连接用 URI mode=ro：目标库不存在时直接报错，绝不落空文件
+            if not self.db_path.is_file():
+                raise StoreError(
+                    "只读状态库不存在（不会创建新文件）",
+                    code="STORE_NOT_FOUND",
+                    details={"path": str(self.db_path)},
+                )
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=self.busy_timeout_ms / 1000.0,
+                isolation_level=None,
+            )
+        else:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=self.busy_timeout_ms / 1000.0,
+                isolation_level=None,
+            )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         conn.execute("PRAGMA foreign_keys = ON")
@@ -304,6 +343,8 @@ class StateStore:
             conn.execute("PRAGMA foreign_keys = ON")
             if version < SCHEMA_VERSION:
                 conn.executescript(_SCHEMA_V1)
+                if version == 1:
+                    self._migrate_v1_to_v2_hashes(conn)
                 now = _utc_now_iso()
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
@@ -323,6 +364,20 @@ class StateStore:
                 "fingerprint TEXT PRIMARY KEY, "
                 "archive_id TEXT, "
                 "muted_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pass_candidates ("
+                "password BLOB PRIMARY KEY, "
+                "source TEXT NOT NULL DEFAULT 'pass', "
+                "source_file TEXT NOT NULL DEFAULT '', "
+                "first_seen_at TEXT NOT NULL, "
+                "last_seen_at TEXT NOT NULL, "
+                "batch_seq INTEGER NOT NULL DEFAULT 0, "
+                "batch_pos INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pass_candidates_order "
+                "ON pass_candidates(source, batch_seq DESC, batch_pos ASC, first_seen_at ASC)"
             )
             conn.commit()
         except StoreError:
@@ -347,6 +402,47 @@ class StateStore:
             ) from exc
         else:
             conn.close()
+
+    def _migrate_v1_to_v2_hashes(self, conn: sqlite3.Connection) -> None:
+        """v1→v2：hashes 唯一约束从 normalized_hash 改为 (archive_id, normalized_hash)。
+
+        同一哈希可被多个归档各自登记/命中，复核通过不再因归档不匹配失败。
+        """
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "CREATE TABLE hashes_v2 ("
+                "id TEXT PRIMARY KEY, "
+                "archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE, "
+                "hashcat_mode INTEGER NOT NULL, "
+                "normalized_hash BLOB NOT NULL, "
+                "extractor TEXT NOT NULL, "
+                "raw_output_ref TEXT NOT NULL DEFAULT '', "
+                "created_at TEXT NOT NULL, "
+                "UNIQUE(archive_id, normalized_hash))"
+            )
+            conn.execute(
+                "INSERT INTO hashes_v2(id, archive_id, hashcat_mode, normalized_hash, "
+                "extractor, raw_output_ref, created_at) "
+                "SELECT id, archive_id, hashcat_mode, normalized_hash, extractor, "
+                "raw_output_ref, created_at FROM hashes"
+            )
+            conn.execute("DROP TABLE hashes")
+            conn.execute("ALTER TABLE hashes_v2 RENAME TO hashes")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hashes_archive ON hashes(archive_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hashes_normalized ON hashes(normalized_hash)"
+            )
+            conn.commit()
+        except sqlite3.DatabaseError:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     def _backup_before_migration(self, conn: sqlite3.Connection, old_version: int) -> Path:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -476,7 +572,9 @@ class StateStore:
                 request.future.set_exception(value)
 
     def _submit(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
-        if self._closed.is_set() or not self._writer_thread.is_alive():
+        if self._readonly:
+            raise StoreError("只读状态库不支持写入", code="STORE_READONLY")
+        if self._closed.is_set() or self._writer_thread is None or not self._writer_thread.is_alive():
             raise StoreError("状态库已关闭", code="STORE_CLOSED")
         future: Future[Any] = Future()
         self._queue.put(_WriteRequest(fn=fn, future=future))
@@ -920,6 +1018,32 @@ class StateStore:
 
         def _refresh_paths(conn: sqlite3.Connection, cid: str, *, ensure_primary: bool) -> None:
             conn.execute("UPDATE archives SET last_seen_at=? WHERE id=?", (now, cid))
+            if ensure_primary:
+                status_row = conn.execute(
+                    "SELECT status FROM archives WHERE id=?", (cid,)
+                ).fetchone()
+                current_status = str(status_row["status"]) if status_row is not None else ""
+                if current_status in _REFRESHABLE_PROBE_STATUSES:
+                    # 同路径同指纹重扫：探针字段以本次重新探针结果为准（环境变化可更新隔离原因）
+                    codec_json = json.dumps(list(info.codec_ids), ensure_ascii=False)
+                    conn.execute(
+                        "UPDATE archives SET format=?, encryption=?, header_encrypted=?, "
+                        "codec_ids_json=?, total_size=?, unpacked_size=?, file_count=?, "
+                        "quarantine_reason=? WHERE id=?",
+                        (
+                            _enum_value(info.format),
+                            _enum_value(info.encryption),
+                            None
+                            if info.header_encrypted is None
+                            else int(bool(info.header_encrypted)),
+                            codec_json,
+                            int(info.total_size),
+                            info.unpacked_size,
+                            info.file_count,
+                            _enum_value(info.quarantine_reason),
+                            cid,
+                        ),
+                    )
             existing_rows = conn.execute(
                 "SELECT path, is_duplicate FROM archive_paths WHERE archive_id=?",
                 (cid,),
@@ -1118,10 +1242,33 @@ class StateStore:
                     if aid == canon_id:
                         continue
                     # 迁移关联数据到规范行（不丢失任何已提取哈希、密码解、进度、改名映射）
-                    conn.execute(
-                        "UPDATE hashes SET archive_id=? WHERE archive_id=?",
-                        (canon_id, aid),
-                    )
+                    # 同归一化哈希在规范行已有哈希时：把候选解迁移到规范哈希行后删除重复哈希行，
+                    # 避免 (archive_id, normalized_hash) 唯一约束冲突。
+                    for dup_hash in conn.execute(
+                        "SELECT id, normalized_hash FROM hashes WHERE archive_id=?", (aid,)
+                    ).fetchall():
+                        dup_hash_id = str(dup_hash["id"])
+                        existing_hash = conn.execute(
+                            "SELECT id FROM hashes WHERE archive_id=? AND normalized_hash=?",
+                            (canon_id, dup_hash["normalized_hash"]),
+                        ).fetchone()
+                        if existing_hash is None:
+                            conn.execute(
+                                "UPDATE hashes SET archive_id=? WHERE id=?",
+                                (canon_id, dup_hash_id),
+                            )
+                        else:
+                            canon_hash_id = str(existing_hash["id"])
+                            conn.execute(
+                                "UPDATE OR IGNORE solutions SET hash_id=? WHERE hash_id=?",
+                                (canon_hash_id, dup_hash_id),
+                            )
+                            conn.execute(
+                                "DELETE FROM solutions WHERE hash_id=?", (dup_hash_id,)
+                            )
+                            conn.execute(
+                                "DELETE FROM hashes WHERE id=?", (dup_hash_id,)
+                            )
                     conn.execute(
                         "INSERT OR IGNORE INTO stage_progress(archive_id, layer, source_ref, status, completed_at) "
                         "SELECT ?, layer, source_ref, status, completed_at FROM stage_progress WHERE archive_id=?",
@@ -1214,7 +1361,8 @@ class StateStore:
         def op(conn: sqlite3.Connection) -> str:
             self._require_archive(conn, archive_id)
             existing = conn.execute(
-                "SELECT id FROM hashes WHERE normalized_hash=?", (sqlite3.Binary(hash_bytes),)
+                "SELECT id FROM hashes WHERE archive_id=? AND normalized_hash=?",
+                (archive_id, sqlite3.Binary(hash_bytes)),
             ).fetchone()
             if existing is not None:
                 return str(existing["id"])
@@ -1238,7 +1386,8 @@ class StateStore:
     def find_hash_by_normalized(self, normalized_hash: bytes) -> dict[str, Any] | None:
         with self._read_connection() as conn:
             row = conn.execute(
-                "SELECT * FROM hashes WHERE normalized_hash=?",
+                "SELECT * FROM hashes WHERE normalized_hash=? "
+                "ORDER BY created_at ASC, id ASC LIMIT 1",
                 (sqlite3.Binary(bytes(normalized_hash)),),
             ).fetchone()
             if row is None:
@@ -1437,6 +1586,85 @@ class StateStore:
             data["password"] = bytes(data["password"])
             data["normalized_hash"] = bytes(data["normalized_hash"])
             return data
+
+    def _backup_database(self) -> Path:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidate = self.db_path.with_name(f"{self.db_path.name}.bak-{stamp}")
+        idx = 1
+        while candidate.exists():
+            idx += 1
+            candidate = self.db_path.with_name(f"{self.db_path.name}.bak-{stamp}-{idx}")
+        with self._read_connection() as src_conn:
+            dest_conn = sqlite3.connect(str(candidate))
+            try:
+                src_conn.backup(dest_conn)
+            finally:
+                dest_conn.close()
+        return candidate
+
+    def count_solutions(self) -> dict[str, int]:
+        """统计 solutions 表记录条数与去重密码数。"""
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS rows, COUNT(DISTINCT password) AS distinct_passwords FROM solutions"
+            ).fetchone()
+            return {
+                "rows": int(row["rows"] or 0),
+                "distinct_passwords": int(row["distinct_passwords"] or 0),
+            }
+
+    def clear_solutions(self, *, backup: bool = True) -> dict[str, Any]:
+        """清空 solutions 表中的所有已破解密码记录（清空前默认在线备份 state.db）。"""
+        if self._readonly:
+            raise StoreError("只读状态库不支持清空已破解密码", code="STORE_READONLY")
+        counts = self.count_solutions()
+        if counts["rows"] <= 0:
+            return {
+                "deleted_rows": 0,
+                "deleted_distinct_passwords": 0,
+                "reset_to_ready": 0,
+                "backup_path": None,
+            }
+        backup_path = self._backup_database() if backup else None
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = _utc_now_iso()
+            row = conn.execute(
+                "SELECT COUNT(*) AS rows, COUNT(DISTINCT password) AS distinct_passwords FROM solutions"
+            ).fetchone()
+            deleted_rows = int(row["rows"] or 0)
+            deleted_distinct = int(row["distinct_passwords"] or 0)
+            conn.execute("DELETE FROM solutions")
+            reset_to_ready = 0
+            pending_rows = conn.execute(
+                "SELECT id, status FROM archives "
+                "WHERE status IN (?, ?) AND encryption != ?",
+                (
+                    ArchiveStatus.SOLVED.value,
+                    ArchiveStatus.EXTRACTING.value,
+                    EncryptionKind.NONE.value,
+                ),
+            ).fetchall()
+            for prow in pending_rows:
+                archive_id = str(prow["id"])
+                self._transition_conn(
+                    conn,
+                    archive_id,
+                    ArchiveStatus.READY,
+                    reason="cleared solutions password records; reset to ready",
+                    run_id=None,
+                    now=now,
+                )
+                conn.execute("DELETE FROM stage_progress WHERE archive_id=?", (archive_id,))
+                reset_to_ready += 1
+            return {
+                "deleted_rows": deleted_rows,
+                "deleted_distinct_passwords": deleted_distinct,
+                "reset_to_ready": reset_to_ready,
+                "backup_path": str(backup_path) if backup_path is not None else None,
+            }
+
+        return dict(self._submit(op))
 
     def export_known_passwords(self) -> list[bytes]:
         with self._read_connection() as conn:
@@ -1798,6 +2026,34 @@ class StateStore:
 
         self._submit(op)
 
+    def reset_layer_progress_for_unsolved(
+        self,
+        layer: CandidateLayer | str,
+        *,
+        statuses: Sequence[ArchiveStatus] = (
+            ArchiveStatus.READY,
+            ArchiveStatus.CRACKING,
+        ),
+    ) -> int:
+        """候选源（如 pass 密码本）变更后，清除未解归档在该层的已完成进度以触发重扫。"""
+        if self._readonly:
+            raise StoreError("只读状态库不支持重置阶段进度", code="STORE_READONLY")
+        layer_text = _layer_value(layer)
+        status_values = [_status_value(item).value for item in statuses]
+        if not status_values:
+            return 0
+
+        def op(conn: sqlite3.Connection) -> int:
+            placeholders = ",".join("?" for _ in status_values)
+            cursor = conn.execute(
+                "DELETE FROM stage_progress WHERE layer=? AND archive_id IN "
+                f"(SELECT id FROM archives WHERE status IN ({placeholders}))",
+                (layer_text, *status_values),
+            )
+            return int(cursor.rowcount or 0)
+
+        return int(self._submit(op))
+
     def get_stage_progress(self, archive_id: str) -> list[dict[str, Any]]:
         with self._read_connection() as conn:
             rows = conn.execute(
@@ -1984,6 +2240,191 @@ class StateStore:
             rows = conn.execute("SELECT * FROM segments ORDER BY rank_start ASC, id ASC").fetchall()
             return [dict(row) for row in rows]
 
+    def clear_segments(self, *, backup: bool = True) -> dict[str, Any]:
+        """清空 segments 表中的候选密码段元数据（清空前默认在线备份 state.db）。"""
+        if self._readonly:
+            raise StoreError("只读状态库不支持清空候选密码段记录", code="STORE_READONLY")
+        with self._read_connection() as conn:
+            before_count = int(conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0])
+        if before_count <= 0:
+            return {"deleted_segments": 0, "backup_path": None}
+        backup_path = self._backup_database() if backup else None
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            count = int(conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0])
+            conn.execute("DELETE FROM segments")
+            return {
+                "deleted_segments": count,
+                "backup_path": str(backup_path) if backup_path is not None else None,
+            }
+
+        return dict(self._submit(op))
+
+    # ------------------------------------------------------------------
+    # pass 候选永久保存表（仅 [8] 清空可删；inbox 严禁写入）
+    # ------------------------------------------------------------------
+
+    def upsert_pass_candidates(
+        self,
+        changed_entries: Sequence[tuple[bytes, str]] = (),
+        unchanged_entries: Sequence[tuple[bytes, str]] = (),
+        *,
+        now: str | None = None,
+    ) -> dict[str, int]:
+        """按字节去重 upsert pass 来源候选：
+        - changed_entries（新增/变更文件）：插入或刷新 last_seen_at 并提升至本轮最前顺序；
+        - unchanged_entries（未变更文件）：不存在时插入（如清空后重建），已存在时仅更新 last_seen_at。
+        """
+        if self._readonly:
+            raise StoreError("只读状态库不支持写入 pass 候选", code="STORE_READONLY")
+        timestamp = now or _utc_now_iso()
+
+        def op(conn: sqlite3.Connection) -> dict[str, int]:
+            max_seq = int(
+                conn.execute("SELECT COALESCE(MAX(batch_seq), 0) FROM pass_candidates").fetchone()[0]
+            )
+            next_seq = max_seq + 1
+            inserted = 0
+            updated = 0
+            pos = 0
+            seen_in_changed: set[bytes] = set()
+
+            for raw_pwd, source_file in changed_entries:
+                pwd = bytes(raw_pwd)
+                if not pwd or pwd in seen_in_changed:
+                    continue
+                seen_in_changed.add(pwd)
+                row = conn.execute(
+                    "SELECT 1 FROM pass_candidates WHERE password=?",
+                    (pwd,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO pass_candidates("
+                        "password, source, source_file, first_seen_at, last_seen_at, batch_seq, batch_pos"
+                        ") VALUES (?, 'pass', ?, ?, ?, ?, ?)",
+                        (pwd, str(source_file), timestamp, timestamp, next_seq, pos),
+                    )
+                    inserted += 1
+                else:
+                    conn.execute(
+                        "UPDATE pass_candidates "
+                        "SET source='pass', source_file=?, last_seen_at=?, batch_seq=?, batch_pos=? "
+                        "WHERE password=?",
+                        (str(source_file), timestamp, next_seq, pos, pwd),
+                    )
+                    updated += 1
+                pos += 1
+
+            seen_in_unchanged: set[bytes] = set()
+            for raw_pwd, source_file in unchanged_entries:
+                pwd = bytes(raw_pwd)
+                if not pwd or pwd in seen_in_changed or pwd in seen_in_unchanged:
+                    continue
+                seen_in_unchanged.add(pwd)
+                row = conn.execute(
+                    "SELECT 1 FROM pass_candidates WHERE password=?",
+                    (pwd,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO pass_candidates("
+                        "password, source, source_file, first_seen_at, last_seen_at, batch_seq, batch_pos"
+                        ") VALUES (?, 'pass', ?, ?, ?, ?, ?)",
+                        (pwd, str(source_file), timestamp, timestamp, next_seq, pos),
+                    )
+                    inserted += 1
+                    pos += 1
+                else:
+                    conn.execute(
+                        "UPDATE pass_candidates SET last_seen_at=? WHERE password=?",
+                        (timestamp, pwd),
+                    )
+                    updated += 1
+
+            total = int(
+                conn.execute("SELECT COUNT(*) FROM pass_candidates WHERE source='pass'").fetchone()[0]
+            )
+            return {
+                "inserted": inserted,
+                "updated": updated,
+                "total": total,
+                "batch_seq": next_seq,
+            }
+
+        return dict(self._submit(op))
+
+    def count_pass_candidates(self) -> int:
+        with self._read_connection() as conn:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pass_candidates'"
+            ).fetchone()
+            if table is None:
+                return 0
+            return int(
+                conn.execute("SELECT COUNT(*) FROM pass_candidates WHERE source='pass'").fetchone()[0]
+            )
+
+    def iter_pass_candidates(self) -> list[bytes]:
+        """按本轮新增/变更优先（batch_seq DESC, batch_pos ASC, first_seen_at ASC）返回全部 pass 候选。"""
+        with self._read_connection() as conn:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pass_candidates'"
+            ).fetchone()
+            if table is None:
+                return []
+            rows = conn.execute(
+                "SELECT password FROM pass_candidates WHERE source='pass' "
+                "ORDER BY batch_seq DESC, batch_pos ASC, first_seen_at ASC"
+            ).fetchall()
+            return [bytes(row["password"]) for row in rows]
+
+    def list_pass_candidates(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        with self._read_connection() as conn:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pass_candidates'"
+            ).fetchone()
+            if table is None:
+                return []
+            sql = (
+                "SELECT password, source, source_file, first_seen_at, last_seen_at, batch_seq, batch_pos "
+                "FROM pass_candidates WHERE source='pass' "
+                "ORDER BY batch_seq DESC, batch_pos ASC, first_seen_at ASC"
+            )
+            params: list[Any] = []
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(int(limit))
+            rows = conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item["password"] = bytes(item["password"])
+                out.append(item)
+            return out
+
+    def clear_pass_candidates(self, *, backup: bool = True) -> dict[str, Any]:
+        """清空 pass_candidates 表及 pass 来源缓存元数据（清空前默认在线备份 state.db）。"""
+        if self._readonly:
+            raise StoreError("只读状态库不支持清空 pass 候选", code="STORE_READONLY")
+        before_count = self.count_pass_candidates()
+        if before_count <= 0:
+            return {"deleted_pass": 0, "backup_path": None}
+        backup_path = self._backup_database() if backup else None
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            count = int(
+                conn.execute("SELECT COUNT(*) FROM pass_candidates WHERE source='pass'").fetchone()[0]
+            )
+            conn.execute("DELETE FROM pass_candidates WHERE source='pass'")
+            conn.execute("DELETE FROM sources WHERE kind='pass'")
+            return {
+                "deleted_pass": count,
+                "backup_path": str(backup_path) if backup_path is not None else None,
+            }
+
+        return dict(self._submit(op))
+
     def replace_segments(self, segments: Sequence[Mapping[str, Any]]) -> None:
         now = _utc_now_iso()
 
@@ -2105,7 +2546,7 @@ class StateStore:
         if self._closed.is_set():
             return
         self._closed.set()
-        if self._writer_thread.is_alive():
+        if self._writer_thread is not None and self._writer_thread.is_alive():
             self._queue.put(_STOP)
             self._writer_thread.join(timeout=15.0)
             if self._writer_thread.is_alive():

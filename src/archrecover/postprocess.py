@@ -39,6 +39,7 @@ from .events import (
     ExtractStarted,
     WarningRaised,
 )
+from .probe import CombinedVolumeWorkspace
 from .runlog import RunLog
 from .scanner import scan_directory
 from .store import StateStore
@@ -651,41 +652,88 @@ def delete_original_paths(
     if mode == "ask":
         return ()
     if mode in ("delete", "permanent"):
-        staged: list[tuple[Path, Path]] = []
-        try:
-            for path in originals:
-                temp = path.with_name(
-                    f".archrecover_del_{uuid.uuid4().hex[:8]}_{path.name}"
-                )
-                os.rename(path, temp)
-                staged.append((path, temp))
-        except OSError as exc:
-            for original, temp in reversed(staged):
-                try:
-                    os.rename(temp, original)
-                except OSError as rollback_exc:
-                    raise ExtractionError(
-                        "删除失败且回滚失败",
-                        code="DELETE_ROLLBACK_FAILED",
-                        details={
-                            "error": str(exc),
-                            "rollback_error": str(rollback_exc),
-                        },
-                    ) from exc
-            raise ExtractionError(
-                "删除准备失败，整组保留",
-                code="DELETE_FAILED",
-                details={"error": str(exc)},
-            ) from exc
-        for original, temp in staged:
+        # 先为每个原包建立同卷硬链接备份：任一卷 unlink 失败时，已删除的卷可用备份
+        # 原子恢复回原名，确保“整组保留”不是只保留尚未删除的那部分。
+        backups: list[tuple[Path, Path]] = []
+        for path in originals:
+            backup = path.with_name(f".archrecover_bak_{uuid.uuid4().hex[:8]}_{path.name}")
             try:
-                temp.unlink()
+                os.link(path, backup)
             except OSError as exc:
+                for _orig, created in backups:
+                    try:
+                        if created.exists():
+                            created.unlink()
+                    except OSError:
+                        pass
                 raise ExtractionError(
-                    "删除失败",
+                    "删除准备失败（无法创建回滚备份），整组保留",
                     code="DELETE_FAILED",
-                    details={"path": str(original), "error": str(exc), "temp": str(temp)},
+                    details={"path": str(path), "error": str(exc)},
                 ) from exc
+            backups.append((path, backup))
+        deleted: list[Path] = []
+        failure: OSError | None = None
+        failed_path: Path | None = None
+        for path, _backup in backups:
+            try:
+                path.unlink()
+            except OSError as exc:
+                failure = exc
+                failed_path = path
+                break
+            deleted.append(path)
+        if failure is not None:
+            restore_errors: list[str] = []
+            restored: list[str] = []
+            for path, backup in backups:
+                if path.exists():
+                    continue
+                try:
+                    os.replace(backup, path)
+                    restored.append(str(path))
+                except OSError as rollback_exc:
+                    restore_errors.append(f"{path}: {rollback_exc}")
+            cleanup_errors: list[str] = []
+            for _path, backup in backups:
+                if backup.exists():
+                    try:
+                        backup.unlink()
+                    except OSError as cleanup_exc:
+                        cleanup_errors.append(f"{backup}: {cleanup_exc}")
+            details = {
+                "path": str(failed_path),
+                "error": str(failure),
+                "restored": restored,
+                "rollback_errors": restore_errors,
+                "backup_cleanup_errors": cleanup_errors,
+            }
+            if restore_errors:
+                raise ExtractionError(
+                    "永久删除失败且回滚恢复不完整",
+                    code="DELETE_ROLLBACK_FAILED",
+                    details=details,
+                ) from failure
+            message = (
+                f"永久删除失败（{failed_path.name if failed_path else '未知卷'} 删除失败），"
+                "已回滚恢复全部原包路径，整组保留"
+            )
+            if cleanup_errors:
+                message += "（部分回滚备份链接清理失败，见详情）"
+            raise ExtractionError(message, code="DELETE_FAILED", details=details) from failure
+        backup_cleanup_errors: list[str] = []
+        for _path, backup in backups:
+            try:
+                if backup.exists():
+                    backup.unlink()
+            except OSError as cleanup_exc:
+                backup_cleanup_errors.append(f"{backup}: {cleanup_exc}")
+        if backup_cleanup_errors:
+            raise ExtractionError(
+                "原包已删除，但回滚备份链接清理失败（备份名仍有残留）",
+                code="DELETE_BACKUP_CLEANUP_FAILED",
+                details={"cleanup_errors": backup_cleanup_errors},
+            )
         return tuple(str(path) for path in originals)
     if mode == "move_processed":
         target_dir = processed_dir or (originals[0].parent / PROCESSED_DIR_NAME)
@@ -845,6 +893,7 @@ class Postprocessor:
         priority_archive_ids: set[str] | None = None,
         include_unencrypted: bool = True,
         reextract_archive_ids: set[str] | None = None,
+        pause_wait: Any | None = None,
     ) -> PostprocessSummary:
         recovered = self.recover_stale_staging(allowed_ids=allowed_archive_ids)
         results: list[PostprocessResult] = []
@@ -883,6 +932,11 @@ class Postprocessor:
             for row in candidates:
                 archive_id = str(row["id"])
                 self._processed_ids.add(archive_id)
+                if pause_wait is not None:
+                    try:
+                        pause_wait()
+                    except Exception:
+                        pass
                 if cancel_event is not None and cancel_event.is_set():
                     self._log(
                         "WARNING",
@@ -1143,9 +1197,11 @@ class Postprocessor:
         raw_dir = staging_dir / "raw"
         final_stage = staging_dir / "final"
         relative_path = str(paths[0])
+        volume_workspace = CombinedVolumeWorkspace()
         try:
+            archive_source = volume_workspace.prepare(paths)
             entries = self.sevenzip.list_entries(
-                paths,
+                archive_source,
                 password=password,
                 cancel_event=cancel_event,
             )
@@ -1237,7 +1293,7 @@ class Postprocessor:
                 ):
                     entry_out = entries_root / str(index)
                     self.sevenzip.extract_entry(
-                        paths,
+                        archive_source,
                         entry_out,
                         raw_entry_path,
                         password=password,
@@ -1281,7 +1337,7 @@ class Postprocessor:
                 sampler_thread.start()
                 try:
                     extract_result = self.sevenzip.extract(
-                        paths,
+                        archive_source,
                         raw_dir,
                         password=password,
                         cancel_event=cancel_event,
@@ -1363,7 +1419,7 @@ class Postprocessor:
                     code="EXTRACT_VERIFY_FAILED",
                 )
             if not self.sevenzip.test(
-                paths,
+                archive_source,
                 password=password,
                 cancel_event=cancel_event,
             ):
@@ -1415,14 +1471,23 @@ class Postprocessor:
                     )
                 except (ValueError, AttributeError):
                     nested_workers = None
+                # 嵌套扫描根目录就是本轮输出目录（位于 extract_dir 内），不能再排除 extract_dir，
+                # 否则输出目录下带层级的子目录会被整棵剪掉；同时传入当前 7z 实际支持的 codec，
+                # 避免嵌套的第三方 codec 7z 被误判 UNSUPPORTED_CODEC 隔离。
+                nested_selection = getattr(self.sevenzip, "selection", None)
+                nested_supported_codecs = (
+                    nested_selection.supported_codecs
+                    if nested_selection is not None
+                    else frozenset()
+                )
                 nested_scan = scan_directory(
                     final_root,
                     project_root=self.project_root,
                     store=self.store,
                     runlog=self.runlog,
                     run_id=run_id,
-                    exclude_dirs=(self.extract_dir,),
                     worker_count=nested_workers,
+                    supported_codecs=nested_supported_codecs,
                 )
                 nested_ids = self._register_nested(
                     nested_scan.findings, archive_id, run_id
@@ -1530,6 +1595,8 @@ class Postprocessor:
                 paths=paths,
                 staging_dir=staging_dir,
             )
+        finally:
+            volume_workspace.close()
 
     def _register_nested(
         self,

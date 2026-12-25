@@ -35,11 +35,11 @@ from .config import (
 from .diagnostics import build_diagnose_zip
 from .errors import ArchRecoverError
 from .hardware import MODE_LABELS, mode_from_string
+from .runlog import password_summary
 from .selfcheck import run_self_check
 from .terminal import (
     DiffRenderer,
     ENGINE_LABELS,
-    _display_password,
     display_width,
     fit_display_width,
     human_bytes,
@@ -121,23 +121,92 @@ def _top_star_label(db_path: Path | str | None = None) -> str:
         if not stars:
             return "无"
         top = stars[0]
-        pwd_text = _display_password(top["password"])
+        pwd_text = password_summary(top["password"])
         count = int(top.get("solved_count", 0) or 0)
         return f"{pwd_text} 解包={count}"
     except Exception:
         return "无"
 
 
-def count_pass_candidates(pass_dir: Path | str) -> int:
-    path = Path(pass_dir)
-    if not path.is_dir():
-        return 0
-    try:
-        from .candidates import PassBook
+def _pass_count_info(
+    pass_dir: Path | str,
+    *,
+    db_path: Path | str | None = None,
+) -> tuple[int, bool]:
+    """返回 (pass 候选计数, 是否来自库内历史且 pass/ 文件为空)。
 
-        return int(PassBook(path).sync().candidate_count)
-    except (OSError, ValueError):
-        return 0
+    计数优先读库内 count_pass_candidates，不重读 pass/ 文件内容；仅当库内尚无
+    pass 来源记录（首次运行前/旧库无表）时才退回文件计数。
+    """
+    target_db = Path(db_path) if db_path is not None else (_project_root() / "data" / "state.db")
+    db_count = 0
+    if target_db.is_file():
+        try:
+            from .store import StateStore
+
+            with StateStore(target_db, readonly=True) as store:
+                db_count = int(store.count_pass_candidates())
+        except Exception:
+            db_count = 0
+    path = Path(pass_dir)
+    if db_count <= 0:
+        return 0, False
+    # 计数以库内 count_pass_candidates 为准，绝不重读 pass/ 文件；
+    # 仅按目录项/大小判断是否为空，用于“（库内历史）”标注。
+    has_candidate_file = False
+    if path.is_dir():
+        try:
+            for child in path.rglob("*.txt"):
+                if child.is_symlink() or not child.is_file():
+                    continue
+                try:
+                    if child.stat().st_size > 0:
+                        has_candidate_file = True
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            has_candidate_file = True
+    return db_count, not has_candidate_file
+
+
+class _MainScreenCache:
+    """主界面静置重绘缓存：工具状态/明星密码/pass 计数仅在失效后重算。"""
+
+    def __init__(self) -> None:
+        self.valid = False
+        self.tool_status: dict[str, Any] = {}
+        self.star_text: str = "无"
+        self.pass_count: int = 0
+        self.pass_history_only: bool = False
+
+    def invalidate(self) -> None:
+        self.valid = False
+
+    def ensure(
+        self,
+        status_fn: Callable[[], Mapping[str, Any]],
+        pass_dir: Path,
+        db_path: Path | str | None = None,
+    ) -> None:
+        if self.valid:
+            return
+        self.tool_status = dict(status_fn())
+        self.pass_count, self.pass_history_only = _pass_count_info(
+            pass_dir, db_path=db_path
+        )
+        self.star_text = _top_star_label(db_path)
+        self.valid = True
+
+
+def count_pass_candidates(
+    pass_dir: Path | str,
+    *,
+    db_path: Path | str | None = None,
+) -> int:
+    """界面 pass 候选数以库内 pass 来源计数为准。"""
+    db_count, _ = _pass_count_info(pass_dir, db_path=db_path)
+    return db_count
 
 
 def tool_statuses() -> dict[str, Any]:
@@ -406,6 +475,7 @@ def _engine_and_pass_line(
     *,
     ansi: bool,
     width: int = 100,
+    pass_history_only: bool = False,
 ) -> str:
     def engine_piece(name: str, ready: bool) -> str:
         text = f"{name} {_ready_label(ready)}"
@@ -429,6 +499,7 @@ def _engine_and_pass_line(
         sevenzip_text = engine_piece("7-Zip", sevenzip_ready)
     hashcat_text = engine_piece("hashcat", bool(status.get("hashcat")))
     john_text = engine_piece("John", bool(status.get("john")))
+    pass_label = f"pass密码本条数: {pass_count}" + ("（库内历史）" if pass_history_only else "")
     full = (
         "引擎状态: "
         + hashcat_text
@@ -436,7 +507,7 @@ def _engine_and_pass_line(
         + sevenzip_text
         + "  "
         + john_text
-        + f"    pass密码本条数: {pass_count}"
+        + f"    {pass_label}"
     )
     if display_width(full) <= width:
         return full
@@ -463,6 +534,7 @@ def render_main_screen(
     config: AppConfig,
     *,
     pass_dir: Path | str | None = None,
+    db_path: Path | str | None = None,
     tool_status: Mapping[str, bool] | None = None,
     config_path: Path | str | None = None,
     config_error: str | None = None,
@@ -472,9 +544,18 @@ def render_main_screen(
     width: int | None = None,
     hardware_sample: Any | None = None,
     star_text: str | None = None,
+    pass_count: int | None = None,
+    pass_history_only: bool | None = None,
 ) -> str:
     status = dict(tool_status) if tool_status is not None else tool_statuses()
-    pass_count = count_pass_candidates(pass_dir or (_project_root() / "pass"))
+    if pass_count is None or pass_history_only is None:
+        computed_pass_count, computed_history_only = _pass_count_info(
+            pass_dir or (_project_root() / "pass"), db_path=db_path
+        )
+        if pass_count is None:
+            pass_count = computed_pass_count
+        if pass_history_only is None:
+            pass_history_only = computed_history_only
     if ansi is None:
         ansi = _ansi_default()
     if width is None:
@@ -483,11 +564,13 @@ def render_main_screen(
 
     target_value = config.paths.target_dir
     extract_value = config.paths.extract_dir
-    target_invalid = any(item.startswith("扫描目录") for item in validation_errors)
+    target_invalid = any(
+        item.startswith(("目标目录", "扫描目录")) for item in validation_errors
+    )
     extract_invalid = any(item.startswith("解压目录") for item in validation_errors)
 
     inner_width = max(1, width - 4)
-    effective_star = star_text if star_text is not None else _top_star_label()
+    effective_star = star_text if star_text is not None else _top_star_label(db_path)
     contents: list[tuple[str, str]] = []
     contents.append(
         (
@@ -511,7 +594,16 @@ def render_main_screen(
         )
     )
     contents.append(
-        ("line", _engine_and_pass_line(status, pass_count, ansi=ansi, width=inner_width))
+        (
+            "line",
+            _engine_and_pass_line(
+                status,
+                pass_count,
+                ansi=ansi,
+                width=inner_width,
+                pass_history_only=pass_history_only,
+            ),
+        )
     )
 
     display_validation_errors = [
@@ -578,7 +670,7 @@ def render_main_screen(
         contents.append(("line", _yellow(notice, ansi)))
     contents.append(("sep", ""))
     contents.append(("line", "[7] 工具自检与诊断包"))
-    contents.append(("line", "[8] 导出密码库"))
+    contents.append(("line", "[8] 导出密码库 / 清空库内密码"))
     contents.append(("line", "[0] 退出"))
     contents.append(("sep", ""))
     contents.append(("line", _bold("[1] 开始运行（默认只跑pass）", ansi)))
@@ -591,29 +683,35 @@ def run_export_flow(
     exports_dir: Path | None = None,
     input_fn: Callable[[str], str] = input,
     print_fn: Callable[[str], None] = print,
+    ansi: bool = False,
 ) -> str:
-    """交互式导出密码库：每次现问范围 [1] 整个候选密码库 [2] 已破解的 [0] 返回。"""
+    """交互式密码库操作（选项 [8]）：导出候选库/已破解密码，或清空数据库内密码。"""
     root = project_root or _project_root()
     out_dir = exports_dir or (root / "exports")
     data_dir = root / "data"
     db_path = data_dir / "state.db"
 
-    print_fn("请选择导出范围：")
-    print_fn("  [1] 整个候选密码库（segments + cold，流式原始字节保真）")
-    print_fn("  [2] 已破解的（solutions 去重，按明星序）")
+    print_fn("请选择密码库操作：")
+    print_fn("  [1] 导出整个候选密码库（segments + cold，流式原始字节保真）")
+    print_fn("  [2] 导出已破解密码（solutions 去重，按明星序）")
+    print_fn("  [3] 清空候选密码库（segments + cold，不影响 pass/ 原文件）")
+    print_fn("  [4] 清空已破解密码（state.db solutions 表，不影响 pass/ 原文件）")
+    print_fn("  [5] 清空全部库内密码（候选密码库 + 已破解密码，不影响 pass/ 原文件）")
     print_fn("  [0] 返回")
-    choice = _strip_quotes(input_fn("请选择导出范围 [0-2]: "))
+    choice = _strip_quotes(input_fn("请选择操作 [0-5]: "))
     if choice == "0" or not choice:
-        return "已取消导出。"
-    if choice not in ("1", "2"):
+        return "已取消操作。"
+    if choice not in ("1", "2", "3", "4", "5"):
         msg = "无效选择，已返回主界面。"
         print_fn(msg)
         return msg
 
     from .password_db import (
         PasswordLibrary,
+        clear_candidate_library,
         export_candidate_library,
         export_solved_passwords,
+        inspect_candidate_library,
     )
     from .store import StateStore
 
@@ -656,26 +754,210 @@ def run_export_flow(
         print_fn(msg)
         return msg
 
-    # choice == "2"
-    if not db_path.is_file():
-        msg = "警告：尚无状态库（state.db），已破解密码为空，未写入空文件。"
+    if choice == "2":
+        if not db_path.is_file():
+            msg = "警告：尚无状态库（state.db），已破解密码为空，未写入空文件。"
+            print_fn(msg)
+            return msg
+        with StateStore(db_path, readonly=True) as store:
+            result = export_solved_passwords(store, out_dir)
+        if result.empty:
+            msg = "警告：已破解密码为空，未写入空文件。"
+            print_fn(msg)
+            return msg
+        if result.error:
+            msg = f"导出中止：{result.error}"
+            print_fn(msg)
+            return msg
+        msg = (
+            f"导出完成（已破解）：{result.count} 条，"
+            f"{human_bytes(result.size_bytes)}（{result.size_bytes} 字节），"
+            f"路径：{result.path}"
+        )
         print_fn(msg)
         return msg
-    with StateStore(db_path, readonly=True) as store:
-        result = export_solved_passwords(store, out_dir)
-    if result.empty:
-        msg = "警告：已破解密码为空，未写入空文件。"
+
+    if choice == "3":
+        cand_stats = {"entries": 0, "files": 0, "db_segments": 0}
+        if data_dir.is_dir() or db_path.is_file():
+            ro_store = StateStore(db_path, readonly=True) if db_path.is_file() else None
+            try:
+                cand_stats = inspect_candidate_library(
+                    PasswordLibrary(data_dir=data_dir, store=ro_store)
+                )
+            finally:
+                if ro_store is not None:
+                    ro_store.close()
+        if cand_stats["files"] <= 0 and cand_stats["db_segments"] <= 0 and cand_stats.get("pass_count", 0) <= 0:
+            msg = "提示：候选密码库已为空，无需清空。"
+            print_fn(msg)
+            return msg
+        print_fn(
+            _red(
+                "警告：此操作将清空数据库内的候选密码库（含库内 pass 候选、segments / cold / 索引），"
+                "不影响 pass/ 与 inbox/ 原文件；清空后下次运行将从 pass/ 文件重新导入。",
+                ansi,
+            )
+        )
+        print_fn(
+            f"  待清空：库内 pass {cand_stats.get('pass_count', 0)} 条，"
+            f"约 {cand_stats['entries']} 条候选，"
+            f"{cand_stats['files']} 个数据文件，"
+            f"{cand_stats['db_segments']} 条 segments 表记录。"
+        )
+        confirm = _strip_quotes(input_fn("确认清空候选密码库? [y/N]: ")).lower()
+        if confirm not in ("y", "yes", "是"):
+            msg = "已取消清空候选密码库。"
+            print_fn(msg)
+            return msg
+        rw_store = StateStore(db_path) if db_path.is_file() else None
+        try:
+            res = clear_candidate_library(
+                PasswordLibrary(data_dir=data_dir, store=rw_store),
+                backup_store=True,
+            )
+        finally:
+            if rw_store is not None:
+                rw_store.close()
+        if res.error:
+            msg = res.error
+            print_fn(msg)
+            return msg
+        parts = [
+            f"已清空候选密码库：移除 {res.removed_files} 个数据文件（约 {res.removed_entries} 条）"
+        ]
+        if res.removed_db_rows > 0:
+            parts.append(f"清理 segments 表 {res.removed_db_rows} 条")
+        if res.backup_path is not None:
+            parts.append(f"备份：{res.backup_path.name}")
+        msg = "，".join(parts) + "。"
         print_fn(msg)
         return msg
-    if result.error:
-        msg = f"导出中止：{result.error}"
+
+    if choice == "4":
+        if not db_path.is_file():
+            msg = "提示：尚无状态库（state.db），已破解密码为空，无需清空。"
+            print_fn(msg)
+            return msg
+        with StateStore(db_path, readonly=True) as ro_store:
+            sol_counts = ro_store.count_solutions()
+        if sol_counts["rows"] <= 0:
+            msg = "提示：数据库内已破解密码为空，无需清空。"
+            print_fn(msg)
+            return msg
+        print_fn(
+            _red(
+                "警告：此操作将清空 state.db 中的全部已破解密码（solutions 表），"
+                "明星密码榜与已破解直查缓存将归零；不影响 pass/ 原文件与已解压文件。",
+                ansi,
+            )
+        )
+        print_fn(
+            f"  待清空：{sol_counts['rows']} 条已破解记录"
+            f"（去重 {sol_counts['distinct_passwords']} 个密码）；清空前将自动备份 state.db。"
+        )
+        confirm = _strip_quotes(input_fn("确认清空已破解密码? [y/N]: ")).lower()
+        if confirm not in ("y", "yes", "是"):
+            msg = "已取消清空已破解密码。"
+            print_fn(msg)
+            return msg
+        with StateStore(db_path) as rw_store:
+            res = rw_store.clear_solutions(backup=True)
+        parts = [
+            f"已清空已破解密码：{res['deleted_rows']} 条记录"
+            f"（去重 {res['deleted_distinct_passwords']} 个）"
+        ]
+        if int(res.get("reset_to_ready", 0) or 0) > 0:
+            parts.append(f"未解压加密包已退回待破解 {res['reset_to_ready']} 个")
+        if res.get("backup_path"):
+            parts.append(f"备份：{Path(str(res['backup_path'])).name}")
+        msg = "，".join(parts) + "。"
         print_fn(msg)
         return msg
-    msg = (
-        f"导出完成（已破解）：{result.count} 条，"
-        f"{human_bytes(result.size_bytes)}（{result.size_bytes} 字节），"
-        f"路径：{result.path}"
+
+    # choice == "5": 清空全部库内密码（候选密码库 + 已破解密码）
+    cand_stats = {"entries": 0, "files": 0, "db_segments": 0}
+    sol_counts = {"rows": 0, "distinct_passwords": 0}
+    if data_dir.is_dir() or db_path.is_file():
+        ro_store = StateStore(db_path, readonly=True) if db_path.is_file() else None
+        try:
+            cand_stats = inspect_candidate_library(
+                PasswordLibrary(data_dir=data_dir, store=ro_store)
+            )
+            if ro_store is not None:
+                sol_counts = ro_store.count_solutions()
+        finally:
+            if ro_store is not None:
+                ro_store.close()
+    cand_empty = (
+        cand_stats["files"] <= 0
+        and cand_stats["db_segments"] <= 0
+        and cand_stats.get("pass_count", 0) <= 0
     )
+    sol_empty = sol_counts["rows"] <= 0
+    if cand_empty and sol_empty:
+        msg = "提示：候选密码库与已破解密码均为空，无需清空。"
+        print_fn(msg)
+        return msg
+    print_fn(
+        _red(
+            "警告：此操作将清空数据库内的全部密码（含库内 pass 候选、候选密码库与 state.db solutions 表），"
+            "不影响 pass/、inbox/ 原文件与已解压文件；清空后下次运行将从 pass/ 文件重新导入。",
+            ansi,
+        )
+    )
+    print_fn(
+        f"  候选密码库：库内 pass {cand_stats.get('pass_count', 0)} 条，"
+        f"约 {cand_stats['entries']} 条（{cand_stats['files']} 个数据文件，"
+        f"{cand_stats['db_segments']} 条 segments 记录）"
+    )
+    print_fn(
+        f"  已破解密码：{sol_counts['rows']} 条记录（去重 {sol_counts['distinct_passwords']} 个密码）"
+    )
+    confirm = _strip_quotes(input_fn("确认清空全部库内密码? [y/N]: ")).lower()
+    if confirm not in ("y", "yes", "是"):
+        msg = "已取消清空全部库内密码。"
+        print_fn(msg)
+        return msg
+
+    backup_name: str | None = None
+    sol_res: dict[str, Any] = {
+        "deleted_rows": 0,
+        "deleted_distinct_passwords": 0,
+        "reset_to_ready": 0,
+        "backup_path": None,
+    }
+    rw_store = StateStore(db_path) if db_path.is_file() else None
+    try:
+        if rw_store is not None and not sol_empty:
+            sol_res = rw_store.clear_solutions(backup=True)
+            if sol_res.get("backup_path"):
+                backup_name = Path(str(sol_res["backup_path"])).name
+        cand_res = clear_candidate_library(
+            PasswordLibrary(data_dir=data_dir, store=rw_store),
+            backup_store=(backup_name is None),
+        )
+        if backup_name is None and cand_res.backup_path is not None:
+            backup_name = cand_res.backup_path.name
+    finally:
+        if rw_store is not None:
+            rw_store.close()
+    if cand_res.error:
+        msg = cand_res.error
+        print_fn(msg)
+        return msg
+    parts = [
+        f"已清空全部库内密码：已破解 {sol_res['deleted_rows']} 条"
+        f"（去重 {sol_res['deleted_distinct_passwords']} 个）",
+        f"候选库文件 {cand_res.removed_files} 个（约 {cand_res.removed_entries} 条）",
+    ]
+    if cand_res.removed_db_rows > 0:
+        parts.append(f"segments 表 {cand_res.removed_db_rows} 条")
+    if int(sol_res.get("reset_to_ready", 0) or 0) > 0:
+        parts.append(f"未解压加密包已退回待破解 {sol_res['reset_to_ready']} 个")
+    if backup_name:
+        parts.append(f"备份：{backup_name}")
+    msg = "，".join(parts) + "。"
     print_fn(msg)
     return msg
 
@@ -1211,11 +1493,16 @@ def run_menu(
     config_path: Path | str | None = None,
     *,
     pass_dir: Path | str | None = None,
+    db_path: Path | str | None = None,
     run_callback: Callable[[AppConfig, threading.Event], Any] | None = None,
     input_fn: Callable[[str], str] = input,
     print_fn: Callable[[str], None] = print,
     tool_status_fn: Callable[[], Mapping[str, bool]] | None = None,
     ansi: bool | None = None,
+    poll_key_fn: Callable[[], str | None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+    redraw_interval: float = 1.0,
 ) -> int:
     path = Path(config_path) if config_path is not None else _project_root() / "config.toml"
     pass_path = Path(pass_dir) if pass_dir is not None else _project_root() / "pass"
@@ -1237,7 +1524,8 @@ def run_menu(
     status_fn = tool_status_fn or tool_statuses
     use_ansi = _ansi_default() if ansi is None else bool(ansi)
     notice: str | None = None
-    console_mode = _console_interactive(input_fn)
+    console_mode = _console_interactive(input_fn) or poll_key_fn is not None
+    screen_cache = _MainScreenCache()
     hw_holder: dict[str, Any] = {"sample": None}
     hw_stop = threading.Event()
     hw_thread: threading.Thread | None = None
@@ -1257,10 +1545,12 @@ def run_menu(
                     validation_errors = validation.errors
 
                 def draw_main() -> None:
+                    screen_cache.ensure(status_fn, pass_path, db_path)
                     screen = render_main_screen(
                         config,
                         pass_dir=pass_path,
-                        tool_status=status_fn(),
+                        db_path=db_path,
+                        tool_status=screen_cache.tool_status,
                         config_path=path,
                         config_error=config_error,
                         validation_errors=validation_errors,
@@ -1268,6 +1558,9 @@ def run_menu(
                         ansi=use_ansi,
                         width=_term_width(),
                         hardware_sample=hw_holder.get("sample"),
+                        star_text=screen_cache.star_text,
+                        pass_count=screen_cache.pass_count,
+                        pass_history_only=screen_cache.pass_history_only,
                     )
                     if renderer is not None:
                         diff_seq = renderer.render_diff(screen, width=_term_width())
@@ -1282,7 +1575,13 @@ def run_menu(
                         if renderer is None:
                             print_fn("请选择 [0-8]: ")
 
-                    choice_raw = _console_choice_loop(draw_main_with_prompt)
+                    choice_raw = _console_choice_loop(
+                        draw_main_with_prompt,
+                        poll_fn=poll_key_fn or _poll_console_key,
+                        sleep_fn=sleep_fn or time.sleep,
+                        monotonic_fn=monotonic_fn or time.monotonic,
+                        redraw_interval=redraw_interval,
+                    )
                 else:
                     draw_main()
                     choice_raw = input_fn("请选择 [0-8]: ")
@@ -1298,6 +1597,9 @@ def run_menu(
                 return 0
             notice = None
             choice = _strip_quotes(choice_raw)
+            # 按键操作完成后缓存失效：配置变更/子菜单返回/运行结束返回都会重算；
+            # 等待按键期间的定时重绘只重画，不重跑工具探测/pass 读取/查库。
+            screen_cache.invalidate()
             if choice == "0":
                 if renderer is not None:
                     print_fn(renderer.exit())
@@ -1356,14 +1658,24 @@ def run_menu(
                     print_fn(message)
                     notice = message
                     continue
-                if not bool(config.run.deep_enabled) and count_pass_candidates(pass_path) == 0:
-                    message = (
-                        f"提示：深挖未开启且 pass 密码本为空（{pass_path}），"
-                        "请先向 pass/ 添加密码或开启 [6] 深挖后再开始运行。"
-                    )
-                    print_fn(message)
-                    notice = message
-                    continue
+                if not bool(config.run.deep_enabled):
+                    _db_pass_n = count_pass_candidates(pass_path)
+                    _file_pass_n = 0
+                    if pass_path.is_dir():
+                        try:
+                            from .candidates import PassBook
+
+                            _file_pass_n = int(PassBook(pass_path).sync().candidate_count)
+                        except (OSError, ValueError):
+                            _file_pass_n = 0
+                    if _db_pass_n == 0 and _file_pass_n == 0:
+                        message = (
+                            f"提示：深挖未开启且 pass 密码本为空且库内无 pass 候选（{pass_path}），"
+                            "请先向 pass/ 添加密码或开启 [6] 深挖后再开始运行。"
+                        )
+                        print_fn(message)
+                        notice = message
+                        continue
                 if renderer is not None:
                     print_fn(renderer.exit())
                 cancel_event = threading.Event()
@@ -1486,6 +1798,7 @@ def run_menu(
                         project_root=_project_root(),
                         input_fn=input_fn,
                         print_fn=print_fn,
+                        ansi=use_ansi,
                     )
                     if renderer is not None:
                         print_fn(renderer.enter())

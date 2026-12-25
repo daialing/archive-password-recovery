@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import io
 import lzma
+import re
+import shutil
 import struct
+import tempfile
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -222,6 +225,84 @@ def _total_size(paths: Sequence[Path]) -> int:
         except OSError:
             continue
     return total
+
+
+_LEGACY_ZIP_SUFFIX_RE = re.compile(r"\.z\d{2}$", re.IGNORECASE)
+
+
+def is_legacy_zip_volumes(paths: Sequence[Path | str]) -> bool:
+    """判断路径序列是否为完整的旧式分卷 ZIP（.z01 < .z02 < ... < .zip）。"""
+    items = [Path(item) for item in paths]
+    if len(items) < 2:
+        return False
+    last = items[-1].name
+    if not last.lower().endswith(".zip"):
+        return False
+    base = last[:-4]
+    for index, item in enumerate(items[:-1], start=1):
+        if item.name.lower() != f"{base}.z{index:02d}".lower():
+            return False
+    return True
+
+
+def materialize_combined_archive(
+    paths: Sequence[Path | str],
+    *,
+    temp_parent: Path | str | None = None,
+) -> tuple[Path, Path]:
+    """按卷序把旧式分卷 ZIP 拼成临时单文件，返回 (单文件路径, 临时目录)。"""
+    items = [Path(item) for item in paths]
+    if not items:
+        raise ValueError("未提供分卷路径")
+    parent = Path(temp_parent) if temp_parent is not None else None
+    temp_dir = Path(tempfile.mkdtemp(prefix="archrecover-vol-", dir=str(parent) if parent else None))
+    target = temp_dir / (items[-1].stem + ".combined.zip")
+    try:
+        with target.open("wb") as out_handle:
+            for item in items:
+                with item.open("rb") as in_handle:
+                    shutil.copyfileobj(in_handle, out_handle, 1024 * 1024)
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    return target, temp_dir
+
+
+class CombinedVolumeWorkspace:
+    """旧式分卷 ZIP 拼接工作区：同一序列只拼一次，退出时清理临时目录。"""
+
+    def __init__(self) -> None:
+        self._temp_dirs: list[Path] = []
+        self._cache: dict[tuple[str, ...], Path] = {}
+
+    def prepare(self, archive: Path | str | Sequence[Path | str]) -> Path:
+        if isinstance(archive, (str, Path)):
+            return Path(archive)
+        items = [Path(item) for item in archive]
+        if not items:
+            raise ValueError("未提供归档路径")
+        if is_legacy_zip_volumes(items):
+            key = tuple(str(item) for item in items)
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+            target, temp_dir = materialize_combined_archive(items)
+            self._temp_dirs.append(temp_dir)
+            self._cache[key] = target
+            return target
+        return items[0]
+
+    def close(self) -> None:
+        while self._temp_dirs:
+            temp_dir = self._temp_dirs.pop()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        self._cache.clear()
+
+    def __enter__(self) -> "CombinedVolumeWorkspace":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
 
 def _probe_with_reader(
@@ -1311,6 +1392,9 @@ __all__ = [
     "read_head_bytes",
     "format_hint_from_name",
     "probe_archive_paths",
+    "is_legacy_zip_volumes",
+    "materialize_combined_archive",
+    "CombinedVolumeWorkspace",
     "ProbeFormatError",
     "direct_only_codecs",
     "is_direct_only_archive",

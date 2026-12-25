@@ -628,8 +628,9 @@ class TestMainScreenRound12(unittest.TestCase):
             self.assertLess(hw_line.index("内存"), hw_line.index("显卡"))
             self.assertTrue(any("扫描: F:\\游戏 → 解压: F:\\111" in line for line in lines))
             engine_line = next(line for line in lines if "引擎状态:" in line)
+            # 界面 pass 候选数以库内 pass 来源计数为准（本测试未导入 state.db，故为 0）
             self.assertIn(
-                "引擎状态: hashcat 就绪  7-Zip ZS 26.05✓  John 就绪    pass密码本条数: 1",
+                "引擎状态: hashcat 就绪  7-Zip ZS 26.05✓  John 就绪    pass密码本条数: 0",
                 engine_line,
             )
             self.assertEqual(text.count("pass密码本条数"), 1)

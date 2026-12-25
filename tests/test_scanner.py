@@ -147,8 +147,8 @@ class TestVolumeGrouping(unittest.TestCase):
             ("name.part02.rar", "name.rar", 2, 1),
             ("name.r00", "name.rar", 1, 0),
             ("name.r01", "name.rar", 2, 0),
-            ("name.z01", "name.zip", 1, 0),
-            ("name.z02", "name.zip", 2, 0),
+            ("name.z01", "name.zip", 1, 1),
+            ("name.z02", "name.zip", 2, 1),
         ]
         for filename, key, index, expected_start in cases:
             with self.subTest(filename=filename):

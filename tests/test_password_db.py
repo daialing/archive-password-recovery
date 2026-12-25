@@ -39,19 +39,19 @@ class TestPasswordLibrary(unittest.TestCase):
                     key="pass",
                     kind="pass",
                     path=pass_file,
-                    factory=iter_values([b"passmaster", b"shared"]),
+                    factory=iter_values([b"passmaster", b"shared", b"alpha", b"beta"]),
                 ),
                 LibrarySourceSpec(
                     key="inbox-a",
                     kind="inbox",
                     path=inbox_a,
-                    factory=iter_values([b"shared", b"alpha", b"beta"]),
+                    factory=iter_values([b"inbox_forbidden_1", b"inbox_forbidden_2"]),
                 ),
                 LibrarySourceSpec(
                     key="inbox-cn",
                     kind="inbox",
                     path=cn_file,
-                    factory=iter_values(["cnfirst".encode("utf-8")]),
+                    factory=iter_values([b"inbox_forbidden_cn"]),
                 ),
                 LibrarySourceSpec(
                     key="known",
@@ -69,21 +69,21 @@ class TestPasswordLibrary(unittest.TestCase):
                     chunk_limit=3,
                 )
                 result = library.build(sources)
-                self.assertEqual(result.total_count, 6)
-                self.assertEqual(result.hot_count, 6)
+                # inbox 候选严禁进入 segments
+                self.assertEqual(result.total_count, 5)
+                self.assertEqual(result.hot_count, 5)
                 self.assertEqual(result.cold_count, 0)
-                ranked = list(library.iter_ranks(1, 6))
-                self.assertEqual(len(ranked), 6)
-                self.assertEqual(set(ranked), {b"cracked-top", b"passmaster", b"shared", b"alpha", b"beta", b"cnfirst"})
+                ranked = list(library.iter_ranks(1, 5))
+                self.assertEqual(len(ranked), 5)
+                self.assertEqual(set(ranked), {b"cracked-top", b"passmaster", b"shared", b"alpha", b"beta"})
+                self.assertNotIn(b"inbox_forbidden_1", ranked)
+                self.assertNotIn(b"inbox_forbidden_cn", ranked)
                 self.assertEqual(ranked[0], b"cracked-top")
                 self.assertEqual(ranked[1], b"passmaster")
-                # shared 同时来自 pass+inbox，次数合并加权；中文表 cnfirst 高于同排名普通表 alpha
-                self.assertLess(ranked.index(b"shared"), ranked.index(b"alpha"))
-                self.assertLess(ranked.index(b"cnfirst"), ranked.index(b"beta"))
                 self.assertEqual(len(store.list_segments()), 3)
                 total_meta = sum(item["entry_count"] for item in store.list_segments())
-                self.assertEqual(total_meta, 6)
-                self.assertEqual(library.layer_count("top1000"), 6)
+                self.assertEqual(total_meta, 5)
+                self.assertEqual(library.layer_count("top1000"), 5)
                 self.assertEqual(list(library.iter_layer("top1000")), ranked)
                 self.assertEqual(list(library.iter_layer("full")), ranked)
 
@@ -92,8 +92,8 @@ class TestPasswordLibrary(unittest.TestCase):
             root = Path(tmp)
             values = [f"pw-{index:04d}".encode() for index in range(12)]
             source = LibrarySourceSpec(
-                key="dict",
-                kind="inbox",
+                key="pass",
+                kind="pass",
                 entries=tuple(values),
                 factory=iter_values(values),
             )
@@ -128,11 +128,11 @@ class TestPasswordLibrary(unittest.TestCase):
             library = PasswordLibrary(root / "data", hot_cap=100, chunk_limit=4)
             specs = [
                 LibrarySourceSpec(
-                    key="first", kind="inbox", path=first,
+                    key="first", kind="pass", path=first,
                     factory=lambda p=first: (line for line in [b"one", b"two"]),
                 ),
                 LibrarySourceSpec(
-                    key="second", kind="inbox", path=second,
+                    key="second", kind="pass", path=second,
                     factory=lambda: iter((b"three",)),
                 ),
             ]
@@ -144,7 +144,7 @@ class TestPasswordLibrary(unittest.TestCase):
             self.assertEqual(result2.sources_reused, 2)
             second.write_bytes(b"three\nfour\n")
             specs[1] = LibrarySourceSpec(
-                key="second", kind="inbox", path=second,
+                key="second", kind="pass", path=second,
                 factory=lambda: iter((b"three", b"four")),
             )
             result3 = library.build(specs)

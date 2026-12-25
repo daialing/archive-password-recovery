@@ -92,6 +92,12 @@ class TestStateMachine(unittest.TestCase):
             (ArchiveStatus.EXTRACTING, ArchiveStatus.SUSPENDED_SPACE),
             (ArchiveStatus.SUSPENDED_SPACE, ArchiveStatus.READY),
             (ArchiveStatus.READY, ArchiveStatus.FAILED),
+            # 重扫重新探针后可恢复：隔离/失败 → READY；环境退化：READY/CRACKING → QUARANTINED
+            (ArchiveStatus.QUARANTINED, ArchiveStatus.READY),
+            (ArchiveStatus.FAILED, ArchiveStatus.READY),
+            (ArchiveStatus.FAILED, ArchiveStatus.QUARANTINED),
+            (ArchiveStatus.READY, ArchiveStatus.QUARANTINED),
+            (ArchiveStatus.CRACKING, ArchiveStatus.QUARANTINED),
         ]
         for current, target in legal:
             with self.subTest(current=current.name, target=target.name):
@@ -107,8 +113,6 @@ class TestStateMachine(unittest.TestCase):
             (ArchiveStatus.CRACKING, ArchiveStatus.EXTRACTING),
             (ArchiveStatus.SOLVED, ArchiveStatus.DONE),
             (ArchiveStatus.DONE, ArchiveStatus.READY),
-            (ArchiveStatus.FAILED, ArchiveStatus.READY),
-            (ArchiveStatus.QUARANTINED, ArchiveStatus.READY),
             (ArchiveStatus.DUPLICATE, ArchiveStatus.CRACKING),
             (ArchiveStatus.CRACKING, ArchiveStatus.CRACKING),
             (ArchiveStatus.EXTRACTING, ArchiveStatus.CRACKING),
