@@ -1,5 +1,23 @@
-# archrecover
+# archrecover — Batch Archive Password Recovery
 
+Batch password recovery orchestrator for encrypted archives (Windows 10/11 x64, Python 3.15+, zero third-party Python dependencies). Point it at a folder, drop your password book in `pass/`, and it scans, extracts hashes, cracks on GPU with hashcat, verifies every hit with native 7-Zip, extracts to a timestamped folder, and asks once before deleting originals.
+
+**Highlights**
+- ZIP (ZipCrypto / WinZip AES), RAR5, 7z (incl. header-encrypted), old-style split ZIP/RAR volumes, nested archives
+- Default run uses only your `pass/` password book (imported into a local DB and kept permanently); deep layers (rules, masks, PRINCE, clues, inbox dictionaries streamed, never stored) are opt-in via `--deep`
+- Every hit re-verified with 7-Zip before extraction; originals are never deleted without verification and your explicit choice
+- Third-party codec 7z (zstd/brotli/lz4…) via 7-Zip ZS direct-try lane
+- Live terminal dashboard, performance tiers, auto-downgrade on GPU heat, pause/resume
+- Export or clear the candidate/cracked password store from the menu
+
+**Quick start**
+```powershell
+cd D:\Deciphering\archrecover
+python archrecover.py --target D:\archives --extract D:\output
+```
+Requires 7-Zip 26.06 and Python 3.15+ in PATH. Put passwords (one per line) in `pass/*.txt`.
+
+---
 批量压缩包密码恢复编排器（Windows 10/11 x64，Python 3.15+，零第三方 Python 依赖）。
 
 ## 能力与默认边界
@@ -70,7 +88,7 @@ python archrecover.py
 ## 安全与日志
 
 - 日志不记录完整密码；外部工具原始输出全存但会脱敏密码与 hashcat 候选回显。
-- 终端明星密码榜只在本机显示完整密码。
+- 终端明星密码榜只显示脱敏形式（如 `Su*** (len=13)`），不显示完整密码。
 - 解压先到同盘暂存目录，校验文件数/总大小并再次 7z 测试后才移动；原包在本轮结束统一询问后处理（回收站不可用自动降级保留，校验不过绝不删）。
 - 分卷整组删除或整组保留；重复副本默认只报告不删除；路径穿越与 Windows 非法名会拦截或净化并登记 rename_map。
 - 嵌套包递归登记，深度超过上限隔离。
